@@ -75,6 +75,9 @@ pub struct ChatMessage {
     pub history_source: Option<Value>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub resolved_mention_uids: std::collections::BTreeMap<String, String>,
+    /// Tags Zalo sent with the text (`mentions`), so the UI marks the exact tagged names.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mentions: Vec<Mention>,
     /// Place of a photo in a batch sent together, which Zalo shows as one grid.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub photo_layout: Option<PhotoLayout>,
@@ -151,6 +154,11 @@ impl ChatMessage {
         if incoming.history_source.is_some() {
             self.history_source = incoming.history_source.clone();
         }
+        // Rows stored before tags were kept gain them from the next server copy.
+        let mentions_changed = self.mentions.is_empty() && !incoming.mentions.is_empty();
+        if mentions_changed {
+            self.mentions = incoming.mentions.clone();
+        }
         // History stored before batch placement was read gains it from the next server copy.
         let layout_changed = self.photo_layout.is_none() && incoming.photo_layout.is_some();
         if layout_changed {
@@ -173,6 +181,7 @@ impl ChatMessage {
         self.delivery = self.delivery.merge(incoming.delivery);
         card_changed
             || layout_changed
+            || mentions_changed
             || previous_mentions != self.resolved_mention_uids
             || before
                 != (
@@ -1793,6 +1802,40 @@ pub struct Mention {
 
 /// Zalo PC's `MENTION_ALL_ID`.
 pub const MENTION_ALL_UID: &str = "-1";
+
+/// Tags from a message's `mentions` (an array, or the same array as a JSON string):
+/// `[{uid, pos, len, type}]` with `uid` -1 for everyone. Entries without a positive length are dropped.
+pub fn wire_mentions(value: Option<&Value>) -> Vec<Mention> {
+    let parsed;
+    let items = match value {
+        Some(Value::Array(items)) => items,
+        Some(Value::String(text)) => match serde_json::from_str::<Value>(text) {
+            Ok(Value::Array(items)) => {
+                parsed = items;
+                &parsed
+            }
+            _ => return Vec::new(),
+        },
+        _ => return Vec::new(),
+    };
+    let number = |v: Option<&Value>| {
+        v.and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())))
+            .and_then(|n| u32::try_from(n).ok())
+    };
+    items
+        .iter()
+        .filter_map(|item| {
+            let uid = match item.get("uid")? {
+                Value::String(uid) => uid.trim().to_owned(),
+                Value::Number(uid) => uid.to_string(),
+                _ => return None,
+            };
+            let pos = number(item.get("pos"))?;
+            let len = number(item.get("len")).filter(|len| *len > 0)?;
+            (!uid.is_empty()).then_some(Mention { uid, pos, len })
+        })
+        .collect()
+}
 
 /// The `mentionInfo` JSON Zalo PC sends with `sendMentionMessage`: `[{pos,uid,len,type}]`, where
 /// `type` is 1 for everyone and 0 for one member. Tags outside the text, overlapping tags and
@@ -5997,6 +6040,7 @@ fn parse_chat_message(it: &Value) -> Option<ChatMessage> {
             .find_map(|key| wire_identity(it.get(*key)))
             .unwrap_or_default(),
         wire_ref: crate::message_model::WireMessageRef::from_raw(it),
+        mentions: wire_mentions(it.get("mentions")),
         sender: display_sender,
         text: content,
         time,
@@ -9164,6 +9208,17 @@ mod rich_card_tests {
         assert_eq!(message.text, "Bài viết");
         assert_eq!(message.link_url.as_deref(), Some("https://example.com/a"));
         assert_eq!(message.card.unwrap()["parts"][0]["desc"], "Tóm tắt");
+    }
+
+    #[test]
+    fn wire_mentions_read_arrays_and_strings() {
+        let tags = wire_mentions(Some(&json!([{"uid": "123", "pos": 0, "len": 7, "type": 0},
+            {"uid": -1, "pos": 8, "len": 4, "type": 1}, {"uid": "9", "pos": 1, "len": 0}])));
+        assert_eq!(tags, vec![Mention { uid: "123".into(), pos: 0, len: 7 }, Mention { uid: "-1".into(), pos: 8, len: 4 }]);
+        let text = json!(r#"[{"uid":"5","pos":"2","len":"3"}]"#);
+        assert_eq!(wire_mentions(Some(&text)), vec![Mention { uid: "5".into(), pos: 2, len: 3 }]);
+        assert!(wire_mentions(Some(&json!("not json"))).is_empty());
+        assert!(wire_mentions(None).is_empty());
     }
 
     #[test]

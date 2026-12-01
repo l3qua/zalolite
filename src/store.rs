@@ -554,6 +554,7 @@ impl MessageStore {
                 let mut reaction_summaries: Vec<crate::reactions::ReactionSummary> = Vec::new();
                 let mut local_path: Option<String> = None;
                 let mut card: Option<serde_json::Value> = None;
+                let mut mentions: Vec<crate::chat::Mention> = Vec::new();
                 let mut is_pinned = false;
                 let mut is_starred = false;
                 let mut link_url = None;
@@ -630,6 +631,7 @@ impl MessageStore {
                             .and_then(|v| v.as_str())
                             .map(str::to_string);
                         card = val.get("card").filter(|v| v.is_object()).cloned();
+                        mentions = crate::chat::wire_mentions(val.get("mentions"));
                     }
                 }
                 let cm = ChatMessage {
@@ -653,6 +655,7 @@ impl MessageStore {
                     reaction_summaries,
                     local_path,
                     card,
+                    mentions,
                     is_pinned,
                     is_starred,
                     link_url,
@@ -782,6 +785,11 @@ impl From<&ChatMessage> for StoredMessage {
         }
         if let Some(card) = &m.card {
             meta.insert("card".into(), card.clone());
+        }
+        if !m.mentions.is_empty() {
+            if let Ok(value) = serde_json::to_value(&m.mentions) {
+                meta.insert("mentions".into(), value);
+            }
         }
         let raw_json = if meta.is_empty() {
             String::new()

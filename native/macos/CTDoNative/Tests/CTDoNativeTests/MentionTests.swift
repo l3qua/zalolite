@@ -1,4 +1,5 @@
 import XCTest
+import NativeBridge
 @testable import CTDoNative
 
 final class MentionTests: XCTestCase {
@@ -32,5 +33,31 @@ final class MentionTests: XCTestCase {
         let links = styled.runs.compactMap { $0.link }
         XCTAssertEqual(links.map(\.scheme), [MessageTypography.mentionScheme])
         XCTAssertEqual(links.map(\.path), ["Huyền Phạm"])
+    }
+
+    func testZaloOffsetsTagNamesTheRegexWouldMiss() {
+        // Lower-case names and an emoji before the tag: offsets count UTF-16 units.
+        let text = "👋 @phương cô ơi"
+        let tags = [MessageMention(uid: "42", pos: 3, len: 7)]
+        let styled = MessageTypography.withMentions(text, tags: tags, outgoing: false)
+        let tagged = styled.runs.filter { $0.link != nil }.map { String(styled[$0.range].characters) }
+        XCTAssertEqual(tagged, ["@phương"])
+        XCTAssertEqual(styled.runs.compactMap { $0.link }.map(\.path), ["id=42"])
+    }
+
+    func testOffsetsThatDoNotLineUpFallBackToNames() {
+        let tags = [MessageMention(uid: "42", pos: 0, len: 3), MessageMention(uid: "7", pos: 50, len: 3)]
+        XCTAssertTrue(MessageTypography.tagRanges("Chào @An", tags: tags).isEmpty)
+        let styled = MessageTypography.withMentions("Chào @An", tags: tags, outgoing: false)
+        XCTAssertEqual(styled.runs.compactMap { $0.link }.map(\.path), ["An"])
+    }
+
+    func testTagsOnLightOutgoingBubblesUseTheAccent() {
+        let previous = UserDefaults.standard.string(forKey: OutgoingBubble.key)
+        defer { UserDefaults.standard.set(previous, forKey: OutgoingBubble.key) }
+        UserDefaults.standard.set(OutgoingBubble.light.rawValue, forKey: OutgoingBubble.key)
+        XCTAssertEqual(MessageTypography.tagColor(outgoing: true).0, .accentColor)
+        UserDefaults.standard.set(OutgoingBubble.soft.rawValue, forKey: OutgoingBubble.key)
+        XCTAssertNotNil(MessageTypography.tagColor(outgoing: true).1)
     }
 }

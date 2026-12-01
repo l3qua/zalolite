@@ -165,8 +165,10 @@ public struct MessageSnapshot: Codable, Identifiable, Hashable, Sendable {
     public var stickerCategoryID: UInt64?
     /// Place of this photo in a batch sent together (Zalo's `group_layout_id`).
     public var photoGroup: PhotoGroup?
+    /// Tags Zalo sent with the text; `pos`/`len` count UTF-16 units of `text`.
+    public var mentions: [MessageMention] = []
     enum CodingKeys: String, CodingKey {
-        case id, text, timestamp, reactions
+        case id, text, timestamp, reactions, mentions
         case reactionDetails = "reaction_details"
         case senderID = "sender_id", senderName = "sender_name", isOutgoing = "is_outgoing"
         case messageType = "msg_type", imageURL = "image_url", fileURL = "file_url", fileName = "file_name"
@@ -200,6 +202,7 @@ public struct MessageSnapshot: Codable, Identifiable, Hashable, Sendable {
         stickerID = try? c.decodeIfPresent(UInt64.self, forKey: .stickerID)
         stickerCategoryID = try? c.decodeIfPresent(UInt64.self, forKey: .stickerCategoryID)
         photoGroup = try? c.decodeIfPresent(PhotoGroup.self, forKey: .photoGroup)
+        mentions = (try? c.decodeIfPresent([MessageMention].self, forKey: .mentions)) ?? []
     }
     public static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.id == rhs.id &&
@@ -223,7 +226,8 @@ public struct MessageSnapshot: Codable, Identifiable, Hashable, Sendable {
         lhs.linkDescription == rhs.linkDescription &&
         lhs.localPath == rhs.localPath &&
         lhs.card == rhs.card &&
-        lhs.photoGroup == rhs.photoGroup
+        lhs.photoGroup == rhs.photoGroup &&
+        lhs.mentions == rhs.mentions
     }
     public func hash(into hasher: inout Hasher) { hasher.combine(id) }
     public var date: Date { bridgeDate(timestamp) }
@@ -232,6 +236,14 @@ public struct MessageSnapshot: Codable, Identifiable, Hashable, Sendable {
         guard case .object(let card)? = card, case .number(let id)? = card["poll_id"], id > 0 else { return nil }
         return UInt64(exactly: id)
     }
+}
+
+/// A tagged name in a message: `uid` is the member, or "-1" for everyone.
+public struct MessageMention: Codable, Hashable, Sendable {
+    public var uid: String
+    public var pos: Int
+    public var len: Int
+    public init(uid: String, pos: Int, len: Int) { self.uid = uid; self.pos = pos; self.len = len }
 }
 
 /// A photo's place in a batch; photos sharing `groupID` are drawn as one grid.

@@ -52,7 +52,7 @@ enum NativeRowSupport {
         // Voice notes, videos, call logs and bare links draw their own cards.
         if RichMedia.isRich(message) { return false }
         // Tagged names are set apart in colour, which the CoreText rows do not draw.
-        if MessageTypography.hasMention(message.text) { return false }
+        if MessageTypography.hasMention(message) { return false }
         // Shared locations and link previews draw their cards in SwiftUI.
         if LocationPoint(message) != nil { return false }
         if MediaPresentation.showsLinkPreview(message) { return false }
