@@ -480,6 +480,9 @@ struct MessageDto {
     /// Batch placement of a photo, so the UI can draw the batch as one grid.
     #[serde(skip_serializing_if = "Option::is_none")]
     photo_group: Option<chat::PhotoLayout>,
+    /// Tagged names: UTF-16 `pos`/`len` in `text`, `uid` -1 for everyone.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    mentions: Vec<chat::Mention>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -826,8 +829,11 @@ fn message_dto(message: &ChatMessage, own_uid: &str) -> MessageDto {
         link_desc: hydrated.link_desc.clone(),
         local_path: hydrated.local_path.clone().filter(|path| path.starts_with('/') && !path.contains("/../")),
         link_thumb: web_url(hydrated.link_thumb.as_deref()),
-        card: hydrated.card.clone().filter(|card| card_kind == "contact" || card_kind == "call" || card.get("poll_id").is_some()),
+        card: hydrated.card.clone().filter(|card| {
+            matches!(card_kind.as_str(), "contact" | "call" | "board") || card.get("poll_id").is_some()
+        }),
         photo_group: hydrated.photo_layout.clone().filter(|_| is_photo),
+        mentions: hydrated.mentions.clone(),
     }
 }
 
@@ -1687,6 +1693,10 @@ impl Core {
             reply_to_id: quoted.as_ref().map(|message| message.id.clone()),
             reply_to_sender: quoted.as_ref().map(|message| message.sender.clone()),
             reply_to_text: quoted.map(|message| message.text),
+            mentions: mention_info
+                .as_deref()
+                .map(|info| chat::wire_mentions(Some(&Value::String(info.to_owned()))))
+                .unwrap_or_default(),
             ..Default::default()
         };
         self.add_sent(thread_id, is_group, message).await
@@ -2937,6 +2947,20 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn message_rows_carry_board_cards_and_tags() {
+        let message = ChatMessage {
+            id: "1".into(),
+            text: "@Lan ơi".into(),
+            card: Some(chat::board_card_json(&[])),
+            mentions: vec![chat::Mention { uid: "42".into(), pos: 0, len: 4 }],
+            ..Default::default()
+        };
+        let dto = serde_json::to_value(message_dto(&message, "")).unwrap();
+        assert_eq!(dto["card"]["kind"], "board");
+        assert_eq!(dto["mentions"][0], json!({"uid": "42", "pos": 0, "len": 4}));
+    }
 
     #[test]
     fn seen_receipt_covers_unread_incoming_messages() {

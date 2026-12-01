@@ -243,6 +243,10 @@ extension AppStore {
             if supports("get_group_members") { threadCommand("get_group_members", thread: thread) }
             return nil
         }
+        if wanted.hasPrefix(MessageTypography.mentionIDPrefix) {
+            let uid = String(wanted.dropFirst(MessageTypography.mentionIDPrefix.count))
+            return members.first { $0.id == uid || $0.string("user_id", "uid") == uid }
+        }
         func same(_ value: String) -> Bool { !value.isEmpty && value.compare(wanted, options: [.caseInsensitive, .diacriticInsensitive]) == .orderedSame }
         return members.first { same($0.string("name", "display_name")) || same(aliases[$0.id] ?? "") }
             ?? members.first { $0.string("name", "display_name").localizedStandardContains(wanted) }

@@ -718,7 +718,7 @@ struct MessageRow: View, Equatable {
                     }
                     if !caption.isEmpty {
                         HStack(alignment:.lastTextBaseline,spacing:7) {
-                            Text(MessageTypography.withMentions(caption, outgoing: message.isOutgoing))
+                            Text(MessageTypography.withMentions(caption, tags: message.mentions, tagText: message.text, outgoing: message.isOutgoing))
                                 .font(.system(size:MessageTextSize.size(14))).foregroundStyle(primary).textSelection(.enabled)
                                 .tint(message.isOutgoing ? primary : .accentColor)
                                 .lineSpacing(1.5).fixedSize(horizontal:false,vertical:true)
