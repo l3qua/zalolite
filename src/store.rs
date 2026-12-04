@@ -641,7 +641,14 @@ impl MessageStore {
                     } else {
                         sm.sender_id
                     },
-                    text: sm.text,
+                    // Rows saved before voice notes had their own label read "[Tập tin] x.aac".
+                    text: if sm.text.starts_with("[Tập tin]")
+                        && link_url.as_deref().is_some_and(crate::chat::is_voice_url)
+                    {
+                        crate::chat::VOICE_TEXT.to_string()
+                    } else {
+                        sm.text
+                    },
                     time,
                     is_outgoing: sm.is_outgoing,
                     ts: sm.ts,

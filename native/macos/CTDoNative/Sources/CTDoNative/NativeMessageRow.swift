@@ -189,10 +189,13 @@ final class TextBlock {
         if times.count > 4000 { times.removeAll() }
         let value = message.date.formatted(.dateTime.hour().minute()); times[minute] = value; return value
     }
+    /// Divider text, like Zalo's "11:35 Hôm nay". It also marks a gap of 15 minutes or more on the
+    /// same day, so the time is always included.
     static func day(_ date: Date) -> String {
-        if Calendar.current.isDateInToday(date) { return "Hôm nay" }
-        if Calendar.current.isDateInYesterday(date) { return "Hôm qua" }
-        return date.formatted(.dateTime.weekday(.wide).day().month(.wide))
+        let time = date.formatted(.dateTime.hour().minute())
+        if Calendar.current.isDateInToday(date) { return "\(time) Hôm nay" }
+        if Calendar.current.isDateInYesterday(date) { return "\(time) Hôm qua" }
+        return "\(time) " + date.formatted(.dateTime.weekday(.wide).day().month(.wide))
     }
 }
 

@@ -29,7 +29,6 @@ enum MediaSource {
 
 /// Media kinds the core stores as plain links or text; recognised by URL shape and Zalo's wording.
 enum RichMedia {
-    private static let voiceExtensions: Set<String> = ["aac", "amr", "m4a", "opus", "ogg"]
     private static let videoExtensions: Set<String> = ["mp4", "mov", "m4v", "webm", "3gp"]
 
     /// A message whose whole text is one web address and that carries no other media.
@@ -40,12 +39,11 @@ enum RichMedia {
         return safeWebURL(text)
     }
 
-    /// Voice notes arrive as `.aac` files on Zalo's voice hosts.
+    /// Voice notes arrive as `.aac` files on Zalo's voice hosts. Audio sent with the file button
+    /// sits on the file hosts and stays a file card, as in Zalo (re-notes/86).
     static func voiceURL(_ message: MessageSnapshot) -> URL? {
         guard let url = safeWebURL(message.fileURL ?? message.linkURL) else { return nil }
-        let host = url.host?.lowercased() ?? ""
-        let ext = url.pathExtension.lowercased()
-        return host.contains("voice") || (voiceExtensions.contains(ext) && host.hasSuffix("zdn.vn")) ? url : nil
+        return (url.host?.lowercased() ?? "").contains("voice") ? url : nil
     }
 
     /// Videos are stored as files on Zalo's video hosts, with a still frame as the thumbnail.

@@ -771,7 +771,8 @@ fn message_dto(message: &ChatMessage, own_uid: &str) -> MessageDto {
         && !is_video
         && (hydrated.link_src.as_deref() == Some("Tập tin Zalo")
             || hydrated.kind == crate::message_model::MessageKind::File
-            || hydrated.text.starts_with("[Tập tin]"));
+            || hydrated.text.starts_with("[Tập tin]")
+            || hydrated.link_url.as_deref().is_some_and(chat::is_voice_url));
     let sticker_url = hydrated.sticker_image_url();
     let sender_id = chat::sidebar_sender_id(&hydrated).unwrap_or_default();
     let card_kind = hydrated.card.as_ref().and_then(|card| card["kind"].as_str()).unwrap_or_default().to_owned();

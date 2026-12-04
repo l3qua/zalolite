@@ -518,11 +518,12 @@ pub(super) async fn execute(
                 let empty = data.is_null()
                     || data.as_object().is_some_and(|items| items.is_empty())
                     || data.as_array().is_some_and(|items| items.is_empty());
-                // A block list with only counters (`{"total":0}`) is an empty list.
+                // A reply with only counters and empty arrays (`{"total":0}`, or Zalo PC's
+                // `{invitations:[], hasMore, total}` for group invitations) is an empty list.
                 let counters_only = data.as_object().is_some_and(|object| {
                     object.values().all(|value| !value.is_object() && !value.is_array() || value.as_array().is_some_and(|a| a.is_empty()))
                 });
-                if items.is_empty() && !empty && !(matches!(command, FeatureCommand::ListBlockedContacts) && counters_only) {
+                if items.is_empty() && !empty && !counters_only {
                     bail!(super::UserError("Zalo trả về danh sách chưa được hỗ trợ. Hãy thử lại sau khi cập nhật ứng dụng."));
                 }
                 // These observed APIs return pages; never imply that the first page is exhaustive.

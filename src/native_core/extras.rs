@@ -261,9 +261,7 @@ pub(super) async fn execute(
                 "phone": text(&["phoneNumber", "phone"]),
                 "friendship": friendship,
                 "full_profile": full.is_some(),
-                // Official accounts (pages) carry `oaInfo`; they take no friend requests.
-                "is_official": source.is_some_and(|p| p.get("oaInfo").is_some_and(|oa| oa.as_object().is_some_and(|o| !o.is_empty()))
-                    || p.get("oa_status").is_some_and(|v| !v.is_null())),
+                "is_official": source.is_some_and(is_official_profile),
             })
         }
         "add_friend" | "accept_friend" | "reject_friend" | "undo_friend" => {
@@ -912,8 +910,28 @@ fn stage_history_file(source: &Path, staging: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Official accounts (pages) take no friend requests. Zalo PC `isOA` checks for a numeric
+/// `type` above 0 (re-notes/85); `oaInfo` and `oa_status` are kept as extra signals.
+fn is_official_profile(profile: &Value) -> bool {
+    let typed = profile.get("type").and_then(|v| {
+        v.as_i64().or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+    });
+    typed.is_some_and(|kind| kind > 0)
+        || profile.get("oaInfo").is_some_and(|oa| oa.as_object().is_some_and(|o| !o.is_empty()))
+        || profile.get("oa_status").is_some_and(|v| !v.is_null())
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn official_accounts_follow_zalo_pc_type() {
+        assert!(is_official_profile(&json!({"displayName": "zBusiness", "type": 5})));
+        assert!(is_official_profile(&json!({"type": "1"})));
+        assert!(is_official_profile(&json!({"oaInfo": {"id": "x"}})));
+        assert!(!is_official_profile(&json!({"displayName": "Lan", "type": 0})));
+        assert!(!is_official_profile(&json!({"displayName": "Lan", "oaInfo": {}})));
+    }
+
     #[test]
     fn optional_text_treats_null_as_absent() {
         let params = json!({"user_id": "1", "message": null, "bad": 5});

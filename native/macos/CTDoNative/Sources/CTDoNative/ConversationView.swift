@@ -243,11 +243,7 @@ struct ConversationView: View {
                         let opensRun = row.startsRun
                         if row.showsTimestamp {
                             // A floating date pill, readable on any wallpaper; times now live inside bubbles.
-                            Group {
-                                if Calendar.current.isDateInToday(message.date) { Text("Hôm nay") }
-                                else if Calendar.current.isDateInYesterday(message.date) { Text("Hôm qua") }
-                                else { Text(message.date, format: .dateTime.weekday(.wide).day().month(.wide)) }
-                            }
+                            Text(verbatim: RowText.day(message.date))
                             .font(.system(size: 12, weight: .semibold)).foregroundStyle(.primary.opacity(0.75))
                             .padding(.horizontal, 11).padding(.vertical, 4)
                             .background(.regularMaterial, in: Capsule())

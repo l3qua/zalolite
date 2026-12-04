@@ -5818,6 +5818,14 @@ fn parse_chat_message(it: &Value) -> Option<ChatMessage> {
             }
         }
     }
+    // Voice notes come as `.aac` attachments on Zalo's voice hosts; label them like Zalo does
+    // instead of with the file name.
+    if sticker_meta.is_none()
+        && (matches!(msg_type.as_str(), "chat.voice" | "voice" | "3")
+            || link_url.as_deref().is_some_and(is_voice_url))
+    {
+        content = VOICE_TEXT.to_string();
+    }
     let is_undo_type = matches!(msg_type.as_str(), "chat.undo" | "undo" | "31");
     if is_undo_type {
         content = "[Tin nhắn đã thu hồi]".to_string();
@@ -5877,6 +5885,13 @@ fn parse_chat_message(it: &Value) -> Option<ChatMessage> {
                 }
             }
         };
+    }
+    if !is_known_msg_type(&msg_type) {
+        note_unknown_msg_type(&msg_type, raw_content_val);
+        if content.is_empty() || content == "[Tin nhắn]" {
+            // Zalo mobile sends types Zalo PC cannot show either (live location, for one).
+            content = UNSUPPORTED_TEXT.to_string();
+        }
     }
 
     let undo_target_id = if is_undo_type {
@@ -6716,6 +6731,73 @@ pub async fn get_user_online_status(s: &Session, uid: &str) -> Result<(bool, Str
     Ok((false, format!("Truy cập {days} ngày trước")))
 }
 
+/// Text for a message type this app cannot show yet.
+pub const UNSUPPORTED_TEXT: &str = "[Tin nhắn chưa hỗ trợ, xem trên điện thoại]";
+
+/// Message types Zalo PC knows (`app.asar` msgType map), plus the short and numeric forms
+/// `normalize_msg_type` produces.
+fn is_known_msg_type(msg_type: &str) -> bool {
+    matches!(
+        msg_type,
+        "" | "webchat" | "chat.text" | "text" | "1" | "chat.photo" | "photo" | "2" | "chat.voice"
+            | "voice" | "3" | "chat.video" | "chat.video.msg" | "video" | "4" | "chat.sticker"
+            | "sticker" | "5" | "chat.gif" | "chat.file" | "file" | "19" | "share.file"
+            | "share.link" | "chat.location" | "chat.location.new" | "location" | "24"
+            | "chat.doodle" | "chat.recommended" | "chat.contact" | "contact" | "chat.undo"
+            | "undo" | "31" | "chat.delete.everyone" | "chat.list.action" | "chat.ecard"
+            | "group.poll" | "chat.todo" | "chat.webcontent" | "chat.webcontent.v2"
+            | "chat.delete" | "chat.list" | "chat.reaction" | "chat.system" | "chat.video.live.msg"
+            | "msginfo.actionlist"
+    ) || msg_type.starts_with("chat.call")
+        || msg_type.starts_with("chat.voip")
+        || msg_type.starts_with("recommened.")
+}
+
+/// One line per unknown message type in `message_types.log` (the worker runs in the data
+/// folder): the type and the names of its content fields, never their values.
+fn note_unknown_msg_type(msg_type: &str, content: Option<&Value>) {
+    use std::io::Write as _;
+    if cfg!(test) {
+        return;
+    }
+    static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let Ok(mut seen) = SEEN.lock() else { return };
+    if seen.iter().any(|known| known == msg_type) || seen.len() > 64 {
+        return;
+    }
+    seen.push(msg_type.to_owned());
+    let parsed = match content {
+        Some(Value::String(text)) => serde_json::from_str::<Value>(text.trim()).ok(),
+        other => other.cloned(),
+    };
+    let keys = parsed
+        .as_ref()
+        .and_then(Value::as_object)
+        .map(|object| object.keys().cloned().collect::<Vec<_>>().join(","))
+        .unwrap_or_default();
+    let kind: String = msg_type.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '_').take(48).collect();
+    let path = std::path::Path::new("message_types.log");
+    if std::fs::metadata(path).is_ok_and(|m| m.len() > 64 * 1024) {
+        return;
+    }
+    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(file, "{} type={kind} content_keys=[{}]", crate::login::unix_now(), keys.chars().take(300).collect::<String>());
+    }
+}
+
+/// Text Zalo shows for a voice note.
+pub const VOICE_TEXT: &str = "[Tin nhắn thoại]";
+
+/// A voice note recorded with Zalo's microphone button. Zalo stores these on its voice hosts
+/// (`*-voice-aac-dl.zdn.vn`); audio files sent with the file button use the file hosts and stay files.
+pub fn is_voice_url(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://")) else {
+        return false;
+    };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or_default().to_ascii_lowercase();
+    host.contains("voice") && host.ends_with("zdn.vn")
+}
+
 /// Send a friend request to a target user (`/api/friend/sendreq`, cmd `11424`).
 pub async fn send_friend_request(s: &Session, to_id: &str, msg: &str) -> Result<Value> {
     if s.login.is_none() {
@@ -6789,7 +6871,8 @@ pub async fn undo_friend_request(s: &Session, fid: &str) -> Result<Value> {
     if s.login.is_none() {
         anyhow::bail!("chưa đăng nhập");
     }
-    let body = obj(&[("fid", json!(fid)), ("imei", json!(s.imei))]);
+    // Zalo PC `undoFriendRequest` sends only `fid` (re-notes/85).
+    let body = obj(&[("fid", json!(fid))]);
     let enc = s.encoded_params(&body)?;
     let host = if s.domains.friend.is_empty() {
         "https://tt-friend-wpa.chat.zalo.me"
@@ -9068,6 +9151,30 @@ mod send_identity_tests {
         assert_eq!(msg.link_src.as_deref(), Some("Hình ảnh Zalo"));
         assert_eq!(msg.text, "[Hình ảnh]");
         assert!(is_zalo_photo_cdn_url(msg.link_url.as_deref().unwrap()));
+    }
+
+    #[test]
+    fn unknown_message_types_say_they_are_unsupported() {
+        let live = json!({
+            "msgId": "9002", "uidFrom": "42", "idTo": "0", "ts": "1700000000000",
+            "msgType": "chat.example.unknown", "content": {"title": ""}
+        });
+        assert_eq!(parse_chat_message(&live).unwrap().text, UNSUPPORTED_TEXT);
+        assert!(is_known_msg_type("chat.location.new"));
+        assert!(!is_known_msg_type("chat.example.unknown"));
+    }
+
+    #[test]
+    fn voice_notes_are_labelled_as_voice_not_files() {
+        let voice = json!({
+            "msgId": "9001", "uidFrom": "42", "idTo": "0", "ts": "1700000000000", "msgType": "chat.voice",
+            "content": {"href": "https://f2-voice-aac-dl.zdn.vn/1/abcd1234.aac", "params": "{\"duration\":7000}"}
+        });
+        let msg = parse_chat_message(&voice).unwrap();
+        assert_eq!(msg.text, VOICE_TEXT);
+        assert!(is_voice_url("https://f2-voice-aac-dl.zdn.vn/1/abcd1234.aac"));
+        assert!(!is_voice_url("https://f21-zfile.zdn.vn/x/memo.m4a?x=1"));
+        assert!(!is_voice_url("https://example.com/voice.aac"));
     }
 
     #[test]

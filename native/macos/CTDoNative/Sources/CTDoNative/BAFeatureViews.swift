@@ -30,72 +30,132 @@ struct ContactsWorkspace: View {
  @EnvironmentObject var store: AppStore
  @State var query = ""
  @State var ascending = true
+ var section: ContactSection { store.contactSection }
+ /// Only people and groups are sorted by name; requests stay newest first, as Zalo lists them.
+ var sortable: Bool { section == .friends || section == .groups }
  var rows: [FeatureRow] {
-  if store.contactSection == .invitations {
-   return store.features.friendInvitations.filter { query.isEmpty || $0.string("name").localizedStandardContains(query) }
+  let source: [FeatureRow]
+  switch section {
+  case .friends: source = store.features.contacts
+  case .groups: source = store.features.groups
+  case .invitations: source = store.features.friendInvitations
+  case .groupInvitations: source = store.features.groupInvitations
+  case .blocked: source = store.features.blockedContacts
   }
-  return (store.contactSection == .groups ? store.features.groups : store.contactSection == .invitations ? store.features.friendInvitations : store.contactSection == .groupInvitations ? store.features.groupInvitations : store.contactSection == .blocked ? store.features.blockedContacts : store.features.contacts)
-   .filter { query.isEmpty || $0.string("name").localizedStandardContains(query) }
-   .sorted { ($0.string("name").localizedStandardCompare($1.string("name")) == .orderedAscending) == ascending }
+  let found = source.filter { query.isEmpty || $0.string("name").localizedStandardContains(query) }
+  if section == .invitations { return found.sorted { $0.number("time") > $1.number("time") } }
+  guard sortable else { return found }
+  return found.sorted { ($0.string("name").localizedStandardCompare($1.string("name")) == .orderedAscending) == ascending }
  }
  /// Friends are grouped by first letter; other lists stay flat.
  var sections: [(String, [FeatureRow])] {
-  guard store.contactSection == .friends else { return [("", rows)] }
+  guard section == .friends, query.isEmpty else { return [("", rows)] }
   var order: [String] = []; var groups: [String: [FeatureRow]] = [:]
   for row in rows { let letter = ComposerAssistText.sectionLetter(row.string("name")); if groups[letter] == nil { order.append(letter) }; groups[letter, default: []].append(row) }
   return order.map { ($0, groups[$0] ?? []) }
  }
  /// The list command behind the sections that can arrive incomplete.
  var sectionCommand: String? {
-  switch store.contactSection {
+  switch section {
   case .invitations: return "list_friend_requests"
   case .groupInvitations: return "list_group_invitations"
   case .blocked: return "list_blocked_contacts"
   default: return nil
   }
  }
+ var searchPrompt: String {
+  switch section {
+  case .friends: return "Tìm bạn bè"
+  case .groups: return "Tìm nhóm"
+  case .invitations: return "Tìm người gửi lời mời"
+  case .groupInvitations: return "Tìm nhóm mời bạn"
+  case .blocked: return "Tìm người đã chặn"
+  }
+ }
+ var countText: String {
+  let n = rows.count
+  switch section {
+  case .friends: return "\(n) bạn"
+  case .groups: return "\(n) nhóm"
+  case .invitations, .groupInvitations: return "\(n) lời mời"
+  case .blocked: return "\(n) người"
+  }
+ }
+ var emptyText: (String, String, String) {
+  switch section {
+  case .friends: return ("Chưa có bạn bè", "person.2", "Bấm Tìm bạn mới để kết bạn qua số điện thoại.")
+  case .groups: return ("Chưa có nhóm", "person.3", "Bấm Tạo nhóm để bắt đầu một nhóm mới.")
+  case .invitations: return ("Không có lời mời kết bạn", "person.crop.circle.badge.plus", "Lời mời mới sẽ hiện ở đây.")
+  case .groupInvitations: return ("Không có lời mời vào nhóm", "envelope.open", "Khi ai đó mời bạn vào nhóm, lời mời sẽ hiện ở đây.")
+  case .blocked: return ("Bạn chưa chặn ai", "hand.raised", "Người bạn chặn sẽ hiện ở đây để bỏ chặn khi cần.")
+  }
+ }
  var listBusy: Bool { !store.busy.isDisjoint(with: ["list_contacts", "list_groups", "list_friend_requests", "list_group_invitations", "list_blocked_contacts"]) }
  var body: some View {
-  VStack(alignment: .leading, spacing: 18) {
-   HStack { Text(store.contactSection.rawValue).font(.title.bold()); Spacer(); if store.supports("create_group") {Button("Tạo nhóm…"){store.showingCreateGroup=true}}; Button("Làm mới", systemImage: "arrow.clockwise") { reload(force: true) } }
-   Group {
-    HStack { TextField(store.contactSection == .groups ? "Tìm nhóm" : "Tìm bạn theo tên", text: $query).textFieldStyle(.roundedBorder); Picker("Sắp xếp", selection: $ascending) { Text("A–Z").tag(true); Text("Z–A").tag(false) }.frame(width: 140); Text("\(rows.count) mục").foregroundStyle(.secondary) }
-    if let command = sectionCommand, store.features.partialLists.contains(command) {
-     Label("Danh sách này mới tải trang đầu, có thể chưa đầy đủ.", systemImage: "info.circle").font(.caption).foregroundStyle(.secondary)
+  VStack(alignment: .leading, spacing: 14) {
+   header
+   HStack(spacing: 10) {
+    TextField(searchPrompt, text: $query).textFieldStyle(.roundedBorder).frame(maxWidth: 320)
+    if sortable {
+     Picker("Sắp xếp", selection: $ascending) { Text("A–Z").tag(true); Text("Z–A").tag(false) }
+      .labelsHidden().pickerStyle(.segmented).fixedSize()
     }
-    List { ForEach(sections, id: \.0) { letter, items in Section(letter) { ForEach(items) { row in
-     HStack(spacing: 12) {
-      AvatarView(name: row.string("name"), url: row.string("avatar"), size: 42, group: store.contactSection == .groups)
-      VStack(alignment: .leading, spacing: 4) {
-       Text(verbatim: row.string("name")).font(.headline).lineLimit(2)
-       if row.number("member_count") > 0 { Text("\(Int(row.number("member_count"))) thành viên").font(.caption).foregroundStyle(.secondary) }
-       if store.contactSection == .invitations { FriendRequestDetail(row: row) }
-      }
-      Spacer()
-      if store.contactSection == .invitations {
-       Button("Chấp nhận"){store.send("accept_friend",parameters:["user_id":.string(row.id)])}.fixedSize()
-        .disabled(store.busy.contains("accept_friend"))
-       Button("Từ chối"){store.send("reject_friend",parameters:["user_id":.string(row.id)])}.fixedSize()
-        .disabled(store.busy.contains("reject_friend"))
-      }
-      if store.contactSection == .groupInvitations {Button("Tham gia"){store.send("join_group_invitation",parameters:["thread_id":.string(row.id)])}}
-      if store.contactSection == .blocked {Button("Bỏ chặn"){store.send("set_contact_blocked",parameters:["user_id":.string(row.id),"blocked":.bool(false)])}}
-      Button("Nhắn tin") { store.openContact(row) }.fixedSize()
-       .disabled(!store.supports("open_contact") && !store.threads.contains { $0.id == row.id })
-      if store.contactSection == .friends && store.supports("check_friend") { Button("Kết nối") { store.send("check_friend", parameters: ["user_id": .string(row.id)]) } }
-     }.padding(.vertical, 7)
-      .contextMenu { contactMenu(row) }
-    } } } }.listStyle(.inset).scrollContentBackground(.hidden)
-     .overlay {
-      if rows.isEmpty {
-       if listBusy { ProgressView("Đang tải danh sách…") }
-       else if !query.isEmpty { EmptyState("Không có kết quả", systemImage: "magnifyingglass", description: Text("Thử từ khóa khác.")) }
-       else { EmptyState("Danh sách trống", systemImage: "person.2", description: Text("Nhấn Làm mới để tải lại từ Zalo.")) }
-      }
-     }
+    Spacer(minLength: 8)
+    Text(countText).font(.callout).foregroundStyle(.secondary).monospacedDigit().lineLimit(1).fixedSize()
    }
-  }.padding(26).frame(maxWidth: .infinity, maxHeight: .infinity).background { WorkspaceBackdrop() }
-   .onValueChange(of:store.contactSection){_,_ in reload()}.onAppear{reload()}
+   if let command = sectionCommand, store.features.partialLists.contains(command) {
+    Label("Mới tải trang đầu, danh sách có thể chưa đủ.", systemImage: "info.circle").font(.caption).foregroundStyle(.secondary)
+   }
+   List {
+    ForEach(sections, id: \.0) { letter, items in
+     if letter.isEmpty { ForEach(items) { row in contactRow(row) } }
+     else { Section { ForEach(items) { row in contactRow(row) } } header: { Text(letter).font(.subheadline.weight(.semibold)).foregroundStyle(.secondary) } }
+    }
+   }.listStyle(.inset).scrollContentBackground(.hidden)
+    .overlay {
+     if rows.isEmpty {
+      if listBusy { ProgressView("Đang tải danh sách…") }
+      else if !query.isEmpty { EmptyState("Không có kết quả", systemImage: "magnifyingglass", description: Text("Thử tìm bằng tên khác.")) }
+      else { EmptyState(emptyText.0, systemImage: emptyText.1, description: Text(emptyText.2)) }
+     }
+    }
+  }.padding(.horizontal, 26).padding(.vertical, 22).frame(maxWidth: .infinity, maxHeight: .infinity).background { WorkspaceBackdrop() }
+   .onValueChange(of: store.contactSection) { _, _ in query = ""; reload() }.onAppear { reload() }
+ }
+ var header: some View {
+  HStack(alignment: .firstTextBaseline, spacing: 10) {
+   Text(section.rawValue).font(.title.bold()).lineLimit(1).minimumScaleFactor(0.8).layoutPriority(1)
+   Spacer(minLength: 8)
+   if sortable, store.supports("create_group") {
+    Button("Tạo nhóm…", systemImage: "person.3") { store.showingCreateGroup = true }.fixedSize()
+   }
+   Button { reload(force: true) } label: { Image(systemName: "arrow.clockwise") }
+    .help("Tải lại danh sách từ Zalo").accessibilityLabel("Làm mới").disabled(listBusy)
+  }
+ }
+ @ViewBuilder func contactRow(_ row: FeatureRow) -> some View {
+  if section == .invitations { FriendRequestCard(row: row).contextMenu { contactMenu(row) } }
+  else {
+   HStack(spacing: 12) {
+    AvatarView(name: row.string("name"), url: row.string("avatar"), size: 40, group: section == .groups || section == .groupInvitations)
+    VStack(alignment: .leading, spacing: 2) {
+     Text(verbatim: row.string("name")).font(.body.weight(.semibold)).lineLimit(1).truncationMode(.tail)
+     if row.number("member_count") > 0 { Text("\(Int(row.number("member_count"))) thành viên").font(.caption).foregroundStyle(.secondary) }
+    }.frame(maxWidth: .infinity, alignment: .leading).layoutPriority(1)
+    switch section {
+    case .groupInvitations:
+     Button("Tham gia") { store.send("join_group_invitation", parameters: ["thread_id": .string(row.id)]) }
+      .buttonStyle(.borderedProminent).fixedSize()
+    case .blocked:
+     Button("Bỏ chặn") { store.send("set_contact_blocked", parameters: ["user_id": .string(row.id), "blocked": .bool(false)]) }.fixedSize()
+    default:
+     Button("Nhắn tin") { store.openContact(row) }.fixedSize()
+      .disabled(!store.supports("open_contact") && !store.threads.contains { $0.id == row.id })
+    }
+   }.padding(.vertical, 5).contentShape(Rectangle())
+    .onTapGesture(count: 2) { if section == .friends || section == .groups { store.openContact(row) } }
+    .contextMenu { contactMenu(row) }
+  }
  }
  @ViewBuilder func contactMenu(_ row: FeatureRow) -> some View {
   Button("Nhắn tin", systemImage: "bubble.left") { store.openContact(row) }
@@ -277,18 +337,40 @@ struct MessageDetailsView: View {
 }
 
 /// The note and date a sender attached to a friend request, as Zalo shows them.
-struct FriendRequestDetail: View {
+/// A received friend request. The note is drawn as a chat bubble, since it is the first message
+/// this person sent; the answers sit under it so the name always keeps its full width.
+struct FriendRequestCard: View {
+ @EnvironmentObject var store: AppStore
  let row: FeatureRow
  var body: some View {
-  let note = row.string("message")
+  let note = row.string("message").trimmingCharacters(in: .whitespacesAndNewlines)
   let time = row.number("time")
-  VStack(alignment: .leading, spacing: 2) {
-   if !note.isEmpty { Text(verbatim: note).font(.callout).lineLimit(3).textSelection(.enabled) }
-   if time > 0 {
-    Text(Date(timeIntervalSince1970: time / 1000), format: .dateTime.day().month().year().hour().minute())
-     .font(.caption).foregroundStyle(.secondary)
-   }
-  }
+  HStack(alignment: .top, spacing: 12) {
+   AvatarView(name: row.string("name"), url: row.string("avatar"), size: 44)
+   VStack(alignment: .leading, spacing: 8) {
+    HStack(alignment: .firstTextBaseline) {
+     Text(verbatim: row.string("name")).font(.body.weight(.semibold)).lineLimit(1)
+     Spacer(minLength: 8)
+     if time > 0 {
+      Text(Date(timeIntervalSince1970: time / 1000), format: .relative(presentation: .named))
+       .font(.caption).foregroundStyle(.secondary).lineLimit(1).fixedSize()
+     }
+    }
+    if !note.isEmpty {
+     Text(verbatim: note).font(.callout).lineLimit(4).textSelection(.enabled)
+      .padding(.horizontal, 12).padding(.vertical, 8)
+      .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+    }
+    HStack(spacing: 8) {
+     Button("Đồng ý") { store.send("accept_friend", parameters: ["user_id": .string(row.id)]) }
+      .buttonStyle(.borderedProminent).disabled(store.busy.contains("accept_friend"))
+     Button("Từ chối") { store.send("reject_friend", parameters: ["user_id": .string(row.id)]) }
+      .disabled(store.busy.contains("reject_friend"))
+     Button("Nhắn tin") { store.openContact(row) }.buttonStyle(.borderless)
+      .disabled(!store.supports("open_contact") && !store.threads.contains { $0.id == row.id })
+    }.controlSize(.regular).fixedSize()
+   }.frame(maxWidth: .infinity, alignment: .leading)
+  }.padding(.vertical, 8)
  }
 }
 
