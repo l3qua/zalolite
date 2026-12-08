@@ -120,6 +120,11 @@ final class TextBlock {
     /// Same flat markers as `MessageTypography.inline`, as an attributed string CoreText can draw.
     private static func styled(_ text: String) -> NSAttributedString {
         let base = RowFont.body.font
+        // A recalled message reads like Zalo's notice, set in italic so it is not mistaken for text.
+        if text == "[Tin nhắn đã thu hồi]" {
+            return NSAttributedString(string: "Tin nhắn đã được thu hồi",
+                                      attributes: attributes(NSFontManager.shared.convert(base, toHaveTrait: .italicFontMask)))
+        }
         guard let markup, text.contains("*") || text.contains("_") || text.contains("~") else { return NSAttributedString(string: text, attributes: attributes(base)) }
         let source = text as NSString
         let result = NSMutableAttributedString()

@@ -344,6 +344,26 @@ impl ChatMessage {
         changed
     }
 
+    /// Turn this message into the recall notice, dropping its media, link and card.
+    pub fn mark_recalled(&mut self) {
+        self.text = RECALLED_TEXT.to_string();
+        self.sticker_id = None;
+        self.sticker_cate_id = None;
+        self.sticker_type = None;
+        self.link_url = None;
+        self.link_title = None;
+        self.link_desc = None;
+        self.link_thumb = None;
+        self.link_src = None;
+        self.local_path = None;
+        self.card = None;
+        self.mentions.clear();
+        self.photo_layout = None;
+        self.reply_to_id = None;
+        self.reply_to_sender = None;
+        self.reply_to_text = None;
+    }
+
     /// Repair cached media metadata without changing captions or signed URL bytes.
     pub fn hydrate_media_metadata(&mut self) -> bool {
         if self.text == "[Tin nhắn đã thu hồi]" {
@@ -5826,6 +5846,18 @@ fn parse_chat_message(it: &Value) -> Option<ChatMessage> {
     {
         content = VOICE_TEXT.to_string();
     }
+    // Videos can arrive with a file type and a file name; Zalo still shows them as videos.
+    if sticker_meta.is_none()
+        && content != VOICE_TEXT
+        && (matches!(msg_type.as_str(), "chat.video.msg" | "chat.video" | "video" | "4")
+            || link_url.as_deref().is_some_and(is_video_url))
+    {
+        link_src = Some("Video Zalo".to_string());
+        let trimmed_c = content.trim();
+        if trimmed_c.is_empty() || trimmed_c.starts_with("[Tập tin]") || trimmed_c.starts_with("http") {
+            content = VIDEO_TEXT.to_string();
+        }
+    }
     let is_undo_type = matches!(msg_type.as_str(), "chat.undo" | "undo" | "31");
     if is_undo_type {
         content = "[Tin nhắn đã thu hồi]".to_string();
@@ -5980,11 +6012,15 @@ fn parse_chat_message(it: &Value) -> Option<ChatMessage> {
         if let Some(q) = it.get("quote").filter(|v| v.is_object()) {
             let q_id = pick_str(q, &["cliMsgId", "globalMsgId", "msgId"]);
             let q_sender = pick_str(q, &["fromD", "dName", "ownerId", "fromUid", "uidFrom"]);
-            let q_text = pick_str(q, &["msg", "message", "content"]).or_else(|| {
-                q.get("msg")
-                    .or_else(|| q.get("content"))
-                    .and_then(extract_content_text)
-            });
+            let q_text = pick_str(q, &["msg", "message", "content"])
+                .filter(|text| !text.trim().is_empty())
+                .or_else(|| {
+                    q.get("msg")
+                        .or_else(|| q.get("content"))
+                        .and_then(extract_content_text)
+                        .filter(|text| !text.trim().is_empty())
+                })
+                .or_else(|| quoted_attachment_label(q));
             (q_id, q_sender, q_text)
         } else {
             (None, None, None)
@@ -6786,6 +6822,8 @@ fn note_unknown_msg_type(msg_type: &str, content: Option<&Value>) {
 }
 
 /// Text Zalo shows for a voice note.
+/// Text of a message its sender recalled; the transcript shows it as a recall notice.
+pub const RECALLED_TEXT: &str = "[Tin nhắn đã thu hồi]";
 pub const VOICE_TEXT: &str = "[Tin nhắn thoại]";
 
 /// A voice note recorded with Zalo's microphone button. Zalo stores these on its voice hosts
@@ -6796,6 +6834,45 @@ pub fn is_voice_url(url: &str) -> bool {
     };
     let host = rest.split(['/', '?', '#']).next().unwrap_or_default().to_ascii_lowercase();
     host.contains("voice") && host.ends_with("zdn.vn")
+}
+
+pub const VIDEO_TEXT: &str = "[Video]";
+
+/// Label for a quoted message that has no text of its own, as Zalo shows it ("[Hình ảnh]",
+/// "[Video]", "[Tập tin] name"). The quote's `attach` holds the attachment as JSON text or an object.
+fn quoted_attachment_label(quote: &Value) -> Option<String> {
+    let attach = match quote.get("attach")? {
+        Value::String(text) if !text.trim().is_empty() => serde_json::from_str::<Value>(text).ok()?,
+        value @ Value::Object(_) => value.clone(),
+        _ => return None,
+    };
+    let url = pick_str(&attach, &["href", "hdUrl", "normalUrl", "oriUrl", "url"]);
+    let thumb = pick_str(&attach, &["thumb", "thumbUrl"]);
+    let title = pick_str(&attach, &["title"]).filter(|t| !t.trim().is_empty());
+    let any = |check: fn(&str) -> bool| url.as_deref().is_some_and(check) || thumb.as_deref().is_some_and(check);
+    if url.as_deref().is_some_and(is_voice_url) {
+        return Some(VOICE_TEXT.to_string());
+    }
+    if url.as_deref().is_some_and(is_video_url) {
+        return Some(VIDEO_TEXT.to_string());
+    }
+    if any(is_zalo_photo_cdn_url) && title.is_none() {
+        return Some("[Hình ảnh]".to_string());
+    }
+    if let Some(title) = title {
+        return Some(if url.is_some() { format!("[Tập tin] {title}") } else { title });
+    }
+    (url.is_some() || thumb.is_some()).then(|| "[Hình ảnh]".to_string())
+}
+
+/// A video sent in Zalo. Zalo keeps these on its video hosts (`video-<region>-<n>.<domain>`), whatever
+/// type the message arrives as; it lists them as "[Video]" and plays them, never as a file.
+pub fn is_video_url(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://")) else {
+        return false;
+    };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or_default().to_ascii_lowercase();
+    host.split('.').next().is_some_and(|label| label == "video" || label.starts_with("video-"))
 }
 
 /// Send a friend request to a target user (`/api/friend/sendreq`, cmd `11424`).
@@ -9175,6 +9252,35 @@ mod send_identity_tests {
         assert!(is_voice_url("https://f2-voice-aac-dl.zdn.vn/1/abcd1234.aac"));
         assert!(!is_voice_url("https://f21-zfile.zdn.vn/x/memo.m4a?x=1"));
         assert!(!is_voice_url("https://example.com/voice.aac"));
+    }
+
+    #[test]
+    fn a_reply_to_a_photo_keeps_its_quote() {
+        let reply = json!({
+            "msgId": "9003", "uidFrom": "42", "idTo": "0", "ts": "1700000000000", "msgType": "webchat",
+            "content": "nàiii",
+            "quote": {"ownerId": "7", "cliMsgId": "1700", "globalMsgId": "8800", "cliMsgType": 32,
+                      "fromD": "Lê Dũng Bá", "msg": "",
+                      "attach": "{\"thumb\":\"https://photo-stal-28.zdn.vn/t/abcd.jpg\",\"href\":\"https://photo-stal-28.zdn.vn/h/abcd.jpg\"}"}
+        });
+        let msg = parse_chat_message(&reply).unwrap();
+        assert_eq!(msg.reply_to_sender.as_deref(), Some("Lê Dũng Bá"));
+        assert_eq!(msg.reply_to_text.as_deref(), Some("[Hình ảnh]"));
+    }
+
+    #[test]
+    fn videos_on_zalo_video_hosts_are_labelled_as_video_not_files() {
+        let shared = json!({
+            "msgId": "9002", "uidFrom": "42", "idTo": "0", "ts": "1700000000000", "msgType": "share.file",
+            "content": {"title": "2aOboRHpAhUt0i9uaCaXWKfctU", "href": "https://video-stal-12.example.me/v/2aObo",
+                        "thumb": "https://photo-stal-28.zdn.vn/t/abcd.jpg"}
+        });
+        let msg = parse_chat_message(&shared).unwrap();
+        assert_eq!(msg.text, VIDEO_TEXT);
+        assert_eq!(msg.link_src.as_deref(), Some("Video Zalo"));
+        assert!(is_video_url("https://video-stal-12.example.me/v/x"));
+        assert!(!is_video_url("https://f21-zfile.zdn.vn/x/clip.mp4"));
+        assert!(!is_video_url("https://example.com/video-tips"));
     }
 
     #[test]

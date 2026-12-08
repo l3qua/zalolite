@@ -211,6 +211,16 @@ impl MessageStore {
         Ok(())
     }
 
+    /// Keep a recalled message in place with the recall notice, as Zalo does. The stored payload
+    /// is dropped so its photo, file or link is not shown again on the next load.
+    pub fn mark_recalled(&mut self, thread_id: &str, msg_id: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE messages SET text = ?3, raw_json = '' WHERE thread_id = ?1 AND msg_id = ?2",
+            params![thread_id, msg_id, crate::chat::RECALLED_TEXT],
+        )?;
+        Ok(())
+    }
+
     /// Delete the given messages of one conversation, matching the stored message ID.
     pub fn delete_thread_messages(&mut self, rows: &[(String, String)]) -> Result<()> {
         for (thread_id, msg_id) in rows {
@@ -626,6 +636,10 @@ impl MessageStore {
                             .get("link_src")
                             .and_then(|v| v.as_str())
                             .map(str::to_string);
+                        // Rows saved before videos had their own label were stored as files.
+                        if link_url.as_deref().is_some_and(crate::chat::is_video_url) {
+                            link_src = Some("Video Zalo".to_string());
+                        }
                         local_path = val
                             .get("local_path")
                             .and_then(|v| v.as_str())
@@ -646,6 +660,10 @@ impl MessageStore {
                         && link_url.as_deref().is_some_and(crate::chat::is_voice_url)
                     {
                         crate::chat::VOICE_TEXT.to_string()
+                    } else if sm.text.starts_with("[Tập tin]")
+                        && link_url.as_deref().is_some_and(crate::chat::is_video_url)
+                    {
+                        crate::chat::VIDEO_TEXT.to_string()
                     } else {
                         sm.text
                     },
