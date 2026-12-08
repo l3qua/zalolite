@@ -233,19 +233,20 @@ extension AppStore {
         threadCommand("delete_message", thread: thread, parameters: ["message_id": .string(message.id), "for_everyone": .bool(true)])
     }
 
-    /// The group member a clicked @tag names, matched on their Zalo name or the alias you gave them.
-    /// Tags carry no ID in stored history, so the open group's member list is the reference; it is
-    /// requested when missing and the click does nothing until it arrives.
+    /// The person a clicked @tag names. A tag with Zalo's offsets carries the person's ID and opens
+    /// their profile at once, even if they left the group. An older tag has only a name, matched on
+    /// the Zalo name or your alias in the group's member list; that list is requested when missing.
     func mentionedMember(_ name: String) -> FeatureRow? {
         let wanted = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !wanted.isEmpty, wanted.caseInsensitiveCompare("All") != .orderedSame, let thread = selectedThread, thread.isGroup else { return nil }
+        if let tag = MessageTypography.taggedPerson(wanted) {
+            let members = features.members[thread.id] ?? []
+            return members.first { $0.id == tag.uid || $0.string("user_id", "uid") == tag.uid }
+                ?? FeatureRow(value: .object(["id": .string(tag.uid), "name": .string(tag.name)]))
+        }
         guard let members = features.members[thread.id] else {
             if supports("get_group_members") { threadCommand("get_group_members", thread: thread) }
             return nil
-        }
-        if wanted.hasPrefix(MessageTypography.mentionIDPrefix) {
-            let uid = String(wanted.dropFirst(MessageTypography.mentionIDPrefix.count))
-            return members.first { $0.id == uid || $0.string("user_id", "uid") == uid }
         }
         func same(_ value: String) -> Bool { !value.isEmpty && value.compare(wanted, options: [.caseInsensitive, .diacriticInsensitive]) == .orderedSame }
         return members.first { same($0.string("name", "display_name")) || same(aliases[$0.id] ?? "") }

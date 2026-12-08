@@ -766,13 +766,16 @@ fn message_dto(message: &ChatMessage, own_uid: &str) -> MessageDto {
         && !links_to_web_page;
     let is_location = hydrated.link_src.as_deref() == Some(chat::LOCATION_LINK_SRC);
     let is_video = hydrated.link_src.as_deref() == Some("Video Zalo")
-        || hydrated.kind == crate::message_model::MessageKind::Video;
+        || hydrated.kind == crate::message_model::MessageKind::Video
+        || hydrated.link_url.as_deref().is_some_and(chat::is_video_url);
     let is_file = !is_photo
         && !is_video
         && (hydrated.link_src.as_deref() == Some("Tập tin Zalo")
             || hydrated.kind == crate::message_model::MessageKind::File
-            || hydrated.text.starts_with("[Tập tin]"));
+            || hydrated.text.starts_with("[Tập tin]")
+            || hydrated.link_url.as_deref().is_some_and(chat::is_voice_url));
     let sticker_url = hydrated.sticker_image_url();
+    let has_quote = hydrated.reply_to_id.is_some();
     let sender_id = chat::sidebar_sender_id(&hydrated).unwrap_or_default();
     let card_kind = hydrated.card.as_ref().and_then(|card| card["kind"].as_str()).unwrap_or_default().to_owned();
     let is_notice = card_kind == "notice"
@@ -820,7 +823,12 @@ fn message_dto(message: &ChatMessage, own_uid: &str) -> MessageDto {
         reaction_details: reaction_details(&hydrated, own_uid),
         reply_to_id: hydrated.reply_to_id,
         reply_to_sender: hydrated.reply_to_sender,
-        reply_to_text: hydrated.reply_to_text,
+        // Replies saved before quoted attachments were labelled keep an empty quote; still show it.
+        reply_to_text: match hydrated.reply_to_text {
+            Some(text) if text.trim().is_empty() && has_quote => Some("[Tin nhắn]".into()),
+            None if has_quote => Some("[Tin nhắn]".into()),
+            other => other,
+        },
         sticker_id: hydrated.sticker_id,
         sticker_cate_id: hydrated.sticker_cate_id,
         sticker_type: hydrated.sticker_type,
@@ -1949,19 +1957,27 @@ impl Core {
                     let thread_id = thread_id.clone();
                     let db_path = self.db_path.clone();
                     tokio::task::spawn_blocking(move || {
-                        MessageStore::open(&db_path)?.delete_message(
-                            &thread_id,
-                            &message.id,
-                            message.ts,
-                        )
+                        let mut store = MessageStore::open(&db_path)?;
+                        if recall {
+                            store.mark_recalled(&thread_id, &message.id)
+                        } else {
+                            store.delete_message(&thread_id, &message.id, message.ts)
+                        }
                     })
                     .await??;
                 }
                 let index = self.known_thread(thread_id, *is_group)?;
-                self.threads[index]
-                    .messages
-                    .retain(|message| &message.id != message_id);
-                emit(&self.output, event("message_removed", json!({"thread_id":thread_id,"message_id":message_id}))).await?;
+                if recall {
+                    // Zalo keeps a recalled message in place as a notice, for both sides (re-notes/89).
+                    for message in self.threads[index].messages.iter_mut().filter(|message| &message.id == message_id) {
+                        message.mark_recalled();
+                    }
+                } else {
+                    self.threads[index]
+                        .messages
+                        .retain(|message| &message.id != message_id);
+                    emit(&self.output, event("message_removed", json!({"thread_id":thread_id,"message_id":message_id}))).await?;
+                }
                 self.persist_best_effort().await?;
                 self.publish().await?;
                 Ok(json!({"message_id": message_id}))
@@ -3244,7 +3260,9 @@ mod tests {
         })
         .await
         .unwrap();
-        assert!(core.known_message("demo-group", true, &id).is_err());
+        let recalled = core.known_message("demo-group", true, &id).unwrap();
+        assert_eq!(recalled.text, chat::RECALLED_TEXT);
+        assert!(recalled.link_url.is_none() && recalled.sticker_id.is_none());
         assert_eq!(
             serde_json::to_value(&core.threads[1].messages).unwrap(),
             serde_json::to_value(original).unwrap()

@@ -42,7 +42,15 @@ final class MentionTests: XCTestCase {
         let styled = MessageTypography.withMentions(text, tags: tags, outgoing: false)
         let tagged = styled.runs.filter { $0.link != nil }.map { String(styled[$0.range].characters) }
         XCTAssertEqual(tagged, ["@phương"])
-        XCTAssertEqual(styled.runs.compactMap { $0.link }.map(\.path), ["id=42"])
+        XCTAssertEqual(styled.runs.compactMap { $0.link }.map(\.path), ["id=42:phương"])
+    }
+
+    func testTagLinksCarryTheIDAndName() {
+        XCTAssertEqual(MessageTypography.taggedPerson("id=42:Voi Coi")?.uid, "42")
+        XCTAssertEqual(MessageTypography.taggedPerson("id=42:Voi: Coi")?.name, "Voi: Coi")
+        XCTAssertEqual(MessageTypography.taggedPerson("id=42")?.name, "")
+        XCTAssertNil(MessageTypography.taggedPerson("Huyền Phạm"))
+        XCTAssertNil(MessageTypography.taggedPerson("id=ab:x"))
     }
 
     func testOffsetsThatDoNotLineUpFallBackToNames() {

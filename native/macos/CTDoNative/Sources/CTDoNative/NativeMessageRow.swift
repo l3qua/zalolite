@@ -120,6 +120,11 @@ final class TextBlock {
     /// Same flat markers as `MessageTypography.inline`, as an attributed string CoreText can draw.
     private static func styled(_ text: String) -> NSAttributedString {
         let base = RowFont.body.font
+        // A recalled message reads like Zalo's notice, set in italic so it is not mistaken for text.
+        if text == "[Tin nhắn đã thu hồi]" {
+            return NSAttributedString(string: "Tin nhắn đã được thu hồi",
+                                      attributes: attributes(NSFontManager.shared.convert(base, toHaveTrait: .italicFontMask)))
+        }
         guard let markup, text.contains("*") || text.contains("_") || text.contains("~") else { return NSAttributedString(string: text, attributes: attributes(base)) }
         let source = text as NSString
         let result = NSMutableAttributedString()
@@ -189,10 +194,13 @@ final class TextBlock {
         if times.count > 4000 { times.removeAll() }
         let value = message.date.formatted(.dateTime.hour().minute()); times[minute] = value; return value
     }
+    /// Divider text, like Zalo's "11:35 Hôm nay". It also marks a gap of 15 minutes or more on the
+    /// same day, so the time is always included.
     static func day(_ date: Date) -> String {
-        if Calendar.current.isDateInToday(date) { return "Hôm nay" }
-        if Calendar.current.isDateInYesterday(date) { return "Hôm qua" }
-        return date.formatted(.dateTime.weekday(.wide).day().month(.wide))
+        let time = date.formatted(.dateTime.hour().minute())
+        if Calendar.current.isDateInToday(date) { return "\(time) Hôm nay" }
+        if Calendar.current.isDateInYesterday(date) { return "\(time) Hôm qua" }
+        return "\(time) " + date.formatted(.dateTime.weekday(.wide).day().month(.wide))
     }
 }
 

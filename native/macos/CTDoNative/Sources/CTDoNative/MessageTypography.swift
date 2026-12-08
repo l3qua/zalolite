@@ -46,6 +46,15 @@ enum MessageTypography {
     static let mentionScheme = "zalolite-mention"
     static let mentionIDPrefix = "id="
 
+    /// The ID and name in a tag link path built by `withMentions` ("id=<uid>:<name>").
+    static func taggedPerson(_ path: String) -> (uid: String, name: String)? {
+        guard path.hasPrefix(mentionIDPrefix) else { return nil }
+        let rest = path.dropFirst(mentionIDPrefix.count)
+        let uid = String(rest.prefix { $0 != ":" })
+        guard !uid.isEmpty, uid.allSatisfy(\.isNumber) else { return nil }
+        return (uid, rest.count > uid.count ? String(rest.dropFirst(uid.count + 1)) : "")
+    }
+
     /// Tag text and member ID from Zalo's UTF-16 offsets; tags outside the text or not starting with
     /// "@" are skipped, since an edited or re-encoded text no longer lines up.
     static func tagRanges(_ text: String, tags: [MessageMention]) -> [(name: String, uid: String)] {
@@ -79,7 +88,8 @@ enum MessageTypography {
             let place = source.range(of: tag.name, range: NSRange(location: from, length: source.length - from))
             guard place.location != NSNotFound else { continue }
             let name = String(tag.name.dropFirst())
-            found.append((place, tag.uid == "-1" || tag.uid.isEmpty ? name : mentionIDPrefix + tag.uid))
+            // "id=<uid>:<name>": the card opens from the ID and shows the name while it loads.
+            found.append((place, tag.uid == "-1" || tag.uid.isEmpty ? name : mentionIDPrefix + tag.uid + ":" + name))
             from = place.location + place.length
         }
         if found.isEmpty, hasMention(text), let mentionPattern {
