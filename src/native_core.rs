@@ -465,6 +465,8 @@ struct MessageDto {
     reply_to_id: Option<String>,
     reply_to_sender: Option<String>,
     reply_to_text: Option<String>,
+    /// Thumbnail of the quoted photo or video, when the quote is one.
+    reply_to_thumb: Option<String>,
     sticker_id: Option<u64>,
     sticker_cate_id: Option<u64>,
     sticker_type: Option<u32>,
@@ -829,6 +831,7 @@ fn message_dto(message: &ChatMessage, own_uid: &str) -> MessageDto {
             None if has_quote => Some("[Tin nhắn]".into()),
             other => other,
         },
+        reply_to_thumb: if has_quote { web_url(hydrated.reply_to_thumb.as_deref()) } else { None },
         sticker_id: hydrated.sticker_id,
         sticker_cate_id: hydrated.sticker_cate_id,
         sticker_type: hydrated.sticker_type,
@@ -1700,6 +1703,7 @@ impl Core {
             client_message_id: client_id.to_string(),
             reply_to_id: quoted.as_ref().map(|message| message.id.clone()),
             reply_to_sender: quoted.as_ref().map(|message| message.sender.clone()),
+            reply_to_thumb: quoted.as_ref().and_then(chat::message_quote_thumb),
             reply_to_text: quoted.map(|message| message.text),
             mentions: mention_info
                 .as_deref()
