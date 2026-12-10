@@ -46,7 +46,8 @@ pub(super) fn start(
             let Some(output) = output.upgrade() else { break; };
             let result = read_page(&context, &mut store, &request);
             let response = match result {
-                Ok(Page { generation, account, thread, before, after, has_more }) => {
+                Ok(Page { generation, account, mut thread, before, after, has_more }) => {
+                    crate::chat::fill_reply_thumbs(&mut thread.messages);
                     let current = context.lock().map(|c| c.generation == generation && c.account == account).unwrap_or(false);
                     if !current { Err(UserError("Tài khoản đã thay đổi. Hãy mở lại hội thoại.").into()) }
                     else {

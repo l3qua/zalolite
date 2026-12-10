@@ -725,6 +725,11 @@ final class AppStore: ObservableObject {
         let quiet = quietRequests.remove(id) != nil
         if event.ok != true {
             if quiet { return }
+            if action.command == "download_media" {
+                // A failed preview or save must not leave "Đang chuẩn bị xem trước…" on screen.
+                pendingPreviews.removeAll(); pendingSaves.removeAll()
+                if features.notification == "Đang chuẩn bị xem trước…" { features.notification = "" }
+            }
             if handleAdditionsFailure(command: action.command, requestID: id, threadID: action.threadID) { return }
             if action.command == "server_auto_replies" {
                 // Shown inside the Settings section; most accounts do not have Zalo Business.

@@ -35,6 +35,9 @@ pub struct ChatMessage {
     pub reply_to_sender: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_to_text: Option<String>,
+    /// Small preview of a quoted photo or video, drawn beside the quote like Zalo does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to_thumb: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reactions: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -362,6 +365,7 @@ impl ChatMessage {
         self.reply_to_id = None;
         self.reply_to_sender = None;
         self.reply_to_text = None;
+        self.reply_to_thumb = None;
     }
 
     /// Repair cached media metadata without changing captions or signed URL bytes.
@@ -1119,6 +1123,9 @@ pub fn merge_thread_into(
                 existing_msg.reply_to_id = msg.reply_to_id;
                 existing_msg.reply_to_sender = msg.reply_to_sender;
                 existing_msg.reply_to_text = msg.reply_to_text;
+            }
+            if existing_msg.reply_to_thumb.is_none() && msg.reply_to_thumb.is_some() {
+                existing_msg.reply_to_thumb = msg.reply_to_thumb;
             }
             if existing_msg.link_url.is_none() && msg.link_url.is_some() {
                 existing_msg.link_url = msg.link_url;
@@ -6008,6 +6015,7 @@ fn parse_chat_message(it: &Value) -> Option<ChatMessage> {
         crate::ui::clock()
     };
 
+    let reply_to_thumb = it.get("quote").filter(|v| v.is_object()).and_then(quoted_attachment_thumb);
     let (reply_to_id, reply_to_sender, reply_to_text) =
         if let Some(q) = it.get("quote").filter(|v| v.is_object()) {
             let q_id = pick_str(q, &["cliMsgId", "globalMsgId", "msgId"]);
@@ -6103,6 +6111,7 @@ fn parse_chat_message(it: &Value) -> Option<ChatMessage> {
         reply_to_id,
         reply_to_sender,
         reply_to_text,
+        reply_to_thumb,
         reactions: extract_reactions(it),
         is_pinned: false,
         is_starred: false,
@@ -6253,6 +6262,39 @@ pub fn local_delete_targets(item: &Value) -> Option<Vec<String>> {
         }
     }
     Some(ids)
+}
+
+/// The messages a recall (`chat.undo`) names. The recall arrives as its own message, with its own
+/// ID and the time of the recall; the recalled message is in its content (`globalMsgId`, `cliMsgId`).
+pub fn recall_targets(item: &Value) -> Option<Vec<String>> {
+    if !matches!(normalize_msg_type(item).as_str(), "chat.undo" | "undo" | "31") {
+        return None;
+    }
+    let content = item.get("content").or_else(|| item.get("message"));
+    let parsed = content
+        .and_then(Value::as_str)
+        .and_then(|text| serde_json::from_str::<Value>(text.trim()).ok());
+    let content = parsed.as_ref().or(content)?;
+    let ids: Vec<String> = ["globalMsgId", "cliMsgId"]
+        .into_iter()
+        .filter_map(|key| wire_identity(content.get(key)))
+        .collect();
+    (!ids.is_empty()).then_some(ids)
+}
+
+/// Mark the messages a recall names as recalled where they stand. Returns how many matched.
+fn apply_recall(messages: &mut [ChatMessage], targets: &[String]) -> usize {
+    let mut found = 0;
+    for message in messages.iter_mut() {
+        let named = targets.iter().any(|id| {
+            id == &message.id || (!message.client_message_id.is_empty() && id == &message.client_message_id)
+        });
+        if named {
+            message.mark_recalled();
+            found += 1;
+        }
+    }
+    found
 }
 
 /// Drop the messages a delete-for-me event names; returns the IDs to remove from storage.
@@ -6408,6 +6450,18 @@ fn merge_preview_batch(threads: &mut Vec<Thread>, resp: &Value, live: bool) -> V
                 }
                 continue;
             }
+            if let Some(targets) = recall_targets(m_val) {
+                // Recall the original in place. A recall of a message not loaded here adds nothing:
+                // shown on its own it would sit at the bottom, at the time of the recall.
+                if let Some((tid, _)) =
+                    extract_message_thread_id_ext(entry, m_val, is_grp, cloud_tid.as_deref())
+                {
+                    if let Some(index) = threads.iter().position(|thread| thread.id == tid) {
+                        apply_recall(&mut threads[index].messages, &targets);
+                    }
+                }
+                continue;
+            }
             let Some(parsed) = parse_chat_message(m_val) else {
                 continue;
             };
@@ -6434,15 +6488,14 @@ fn merge_preview_batch(threads: &mut Vec<Thread>, resp: &Value, live: bool) -> V
                     {
                         existing.id = parsed.id;
                     }
-                    if parsed.ts > 0 && existing.ts != parsed.ts {
+                    let recalled = parsed.text.trim() == RECALLED_TEXT;
+                    // A recall carries the time of the recall; the message keeps its own place.
+                    if parsed.ts > 0 && existing.ts != parsed.ts && !recalled {
                         existing.ts = parsed.ts;
                         existing.time = parsed.time;
                     }
-                    if parsed.text.trim() == "[Tin nhắn đã thu hồi]" {
-                        existing.text = "[Tin nhắn đã thu hồi]".to_string();
-                        existing.sticker_id = None;
-                        existing.link_url = None;
-                        existing.link_thumb = None;
+                    if recalled {
+                        existing.mark_recalled();
                     }
                     if existing.photo_layout.is_none() && parsed.photo_layout.is_some() {
                 existing.photo_layout = parsed.photo_layout.clone();
@@ -6456,6 +6509,9 @@ fn merge_preview_batch(threads: &mut Vec<Thread>, resp: &Value, live: bool) -> V
                         existing.reply_to_id = parsed.reply_to_id;
                         existing.reply_to_sender = parsed.reply_to_sender;
                         existing.reply_to_text = parsed.reply_to_text;
+                    }
+                    if existing.reply_to_thumb.is_none() && parsed.reply_to_thumb.is_some() {
+                        existing.reply_to_thumb = parsed.reply_to_thumb;
                     }
                     if existing.link_url.is_none() && parsed.link_url.is_some() {
                         existing.link_url = parsed.link_url;
@@ -6838,14 +6894,93 @@ pub fn is_voice_url(url: &str) -> bool {
 
 pub const VIDEO_TEXT: &str = "[Video]";
 
+/// Zalo on the phone keeps a sticker message as the code "[^<category>,<sticker>^]", and phone
+/// sync copies that text as is. Returns the category and sticker IDs.
+pub fn mobile_sticker_code(text: &str) -> Option<(u64, u64)> {
+    let inner = text.trim().strip_prefix("[^")?.strip_suffix("^]")?;
+    let (cate, id) = inner.split_once(',')?;
+    let cate = cate.trim().parse::<u64>().ok()?;
+    let id = id.trim().parse::<u64>().ok()?;
+    (id > 0).then_some((cate, id))
+}
+
+/// Parse the quote's `attach`, which Zalo sends as JSON text or as an object.
+fn quoted_attachment(quote: &Value) -> Option<Value> {
+    match quote.get("attach")? {
+        Value::String(text) if !text.trim().is_empty() => serde_json::from_str::<Value>(text).ok(),
+        value @ Value::Object(_) => Some(value.clone()),
+        _ => None,
+    }
+}
+
+/// Thumbnail of a quoted photo or video. Files and voice notes have none worth showing.
+fn quoted_attachment_thumb(quote: &Value) -> Option<String> {
+    let attach = quoted_attachment(quote)?;
+    let url = pick_str(&attach, &["href", "hdUrl", "normalUrl", "oriUrl", "url"]);
+    if url.as_deref().is_some_and(is_voice_url) {
+        return None;
+    }
+    let is_video = url.as_deref().is_some_and(is_video_url);
+    let thumb = pick_str(&attach, &["thumb", "thumbUrl"]).filter(|t| t.starts_with("http"));
+    let title = pick_str(&attach, &["title"]).filter(|t| !t.trim().is_empty());
+    if title.is_some() && !is_video && !thumb.as_deref().is_some_and(is_zalo_photo_cdn_url) {
+        return None;
+    }
+    thumb.or_else(|| url.filter(|u| !is_video && is_zalo_photo_cdn_url(u)))
+}
+
+/// Picture of a message, for a reply that quotes it: a photo's thumbnail, or a video's poster.
+pub fn message_quote_thumb(message: &ChatMessage) -> Option<String> {
+    let thumb = message.link_thumb.clone().filter(|t| t.starts_with("http"));
+    let url = message.link_url.as_deref();
+    if url.is_some_and(is_video_url) || message.link_src.as_deref() == Some("Video Zalo") {
+        return thumb;
+    }
+    let photo = message.link_src.as_deref() == Some("Hình ảnh Zalo")
+        || message.kind == crate::message_model::MessageKind::Photo
+        || url.is_some_and(is_zalo_photo_cdn_url) && message.link_desc.is_none();
+    if !photo {
+        return None;
+    }
+    thumb.or_else(|| url.filter(|u| is_zalo_photo_cdn_url(u)).map(str::to_string))
+}
+
+/// Give replies a picture of the photo they quote when that photo is in the same list. Stored
+/// history keeps only the quote's text, so this is how older replies get their thumbnail.
+pub fn fill_reply_thumbs(messages: &mut [ChatMessage]) {
+    let wanted: Vec<(usize, String)> = messages
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| m.reply_to_thumb.is_none())
+        .filter_map(|(i, m)| m.reply_to_id.clone().filter(|id| !id.is_empty()).map(|id| (i, id)))
+        .collect();
+    if wanted.is_empty() {
+        return;
+    }
+    let pictures: std::collections::HashMap<&str, String> = messages
+        .iter()
+        .filter_map(|m| message_quote_thumb(m).map(|thumb| (m, thumb)))
+        .flat_map(|(m, thumb)| {
+            [m.id.as_str(), m.client_message_id.as_str()]
+                .into_iter()
+                .filter(|id| !id.is_empty())
+                .map(move |id| (id, thumb.clone()))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let found: Vec<(usize, String)> = wanted
+        .into_iter()
+        .filter_map(|(i, id)| pictures.get(id.as_str()).map(|thumb| (i, thumb.clone())))
+        .collect();
+    for (i, thumb) in found {
+        messages[i].reply_to_thumb = Some(thumb);
+    }
+}
+
 /// Label for a quoted message that has no text of its own, as Zalo shows it ("[Hình ảnh]",
 /// "[Video]", "[Tập tin] name"). The quote's `attach` holds the attachment as JSON text or an object.
 fn quoted_attachment_label(quote: &Value) -> Option<String> {
-    let attach = match quote.get("attach")? {
-        Value::String(text) if !text.trim().is_empty() => serde_json::from_str::<Value>(text).ok()?,
-        value @ Value::Object(_) => value.clone(),
-        _ => return None,
-    };
+    let attach = quoted_attachment(quote)?;
     let url = pick_str(&attach, &["href", "hdUrl", "normalUrl", "oriUrl", "url"]);
     let thumb = pick_str(&attach, &["thumb", "thumbUrl"]);
     let title = pick_str(&attach, &["title"]).filter(|t| !t.trim().is_empty());
@@ -8240,6 +8375,29 @@ mod tests {
     }
 
     #[test]
+    fn a_recall_from_someone_else_marks_the_original_where_it_stands() {
+        let sent = json!({"data":[{"idTo":"u1","messages":[
+            {"msgId":"201","cliMsgId":"9201","content":"Lâm ko","ts":1729501000000_i64,"uidFrom":"u1"},
+            {"msgId":"202","content":"là nấu t","ts":1729501060000_i64,"uidFrom":"u1"}
+        ]}]});
+        let mut threads = vec![sample_thread("u1")];
+        merge_live_previews(&mut threads, &sent);
+        let recall = json!({"data":[{"idTo":"u1","messages":[
+            {"msgId":"299","msgType":"chat.undo","ts":1729501180000_i64,"uidFrom":"u1",
+             "content":{"globalMsgId":"201","cliMsgId":"9201","deleteMsg":1}}
+        ]}]});
+        merge_live_previews(&mut threads, &recall);
+        let messages = &threads[0].messages;
+        assert_eq!(messages.len(), 2, "the recall adds no row of its own");
+        assert_eq!(messages[0].id, "201");
+        assert_eq!(messages[0].text, RECALLED_TEXT);
+        assert_eq!(messages[0].ts, 1729501000000);
+        assert_eq!(messages[1].text, "là nấu t");
+        let as_text = json!({"msgType":"chat.undo","content":"{\"globalMsgId\":201}"});
+        assert_eq!(recall_targets(&as_text), Some(vec!["201".to_string()]));
+    }
+
+    #[test]
     fn merge_live_previews_respects_read_points_and_new_conversations() {
         let mut threads = Vec::new();
         let batch = json!({"data":{"clearUnreads":[{"idTo":"u1","lastMsgId":"100"}],
@@ -9255,6 +9413,16 @@ mod send_identity_tests {
     }
 
     #[test]
+    fn phone_sticker_codes_name_the_sticker() {
+        assert_eq!(mobile_sticker_code("[^10293,21285^]"), Some((10293, 21285)));
+        assert_eq!(mobile_sticker_code(" [^0,3^] "), Some((0, 3)));
+        assert_eq!(mobile_sticker_code("[^a,3^]"), None);
+        assert_eq!(mobile_sticker_code("xem [^1,2^]"), None);
+        let message = ChatMessage { sticker_id: Some(3), sticker_cate_id: Some(0), ..Default::default() };
+        assert!(message.sticker_image_url().unwrap().ends_with("/default/thumb/3.png"));
+    }
+
+    #[test]
     fn a_reply_to_a_photo_keeps_its_quote() {
         let reply = json!({
             "msgId": "9003", "uidFrom": "42", "idTo": "0", "ts": "1700000000000", "msgType": "webchat",
@@ -9266,6 +9434,26 @@ mod send_identity_tests {
         let msg = parse_chat_message(&reply).unwrap();
         assert_eq!(msg.reply_to_sender.as_deref(), Some("Lê Dũng Bá"));
         assert_eq!(msg.reply_to_text.as_deref(), Some("[Hình ảnh]"));
+        assert_eq!(msg.reply_to_thumb.as_deref(), Some("https://photo-stal-28.zdn.vn/t/abcd.jpg"));
+    }
+
+    #[test]
+    fn stored_replies_borrow_the_quoted_photo_from_the_thread() {
+        let photo = ChatMessage {
+            id: "8800".into(),
+            client_message_id: "1700".into(),
+            text: "[Hình ảnh]".into(),
+            link_url: Some("https://photo-stal-28.zdn.vn/h/abcd.jpg".into()),
+            link_thumb: Some("https://photo-stal-28.zdn.vn/t/abcd.jpg".into()),
+            link_src: Some("Hình ảnh Zalo".into()),
+            ..Default::default()
+        };
+        let reply = ChatMessage { id: "9003".into(), reply_to_id: Some("1700".into()), ..Default::default() };
+        let text_reply = ChatMessage { id: "9004".into(), reply_to_id: Some("9003".into()), ..Default::default() };
+        let mut messages = vec![photo, reply, text_reply];
+        fill_reply_thumbs(&mut messages);
+        assert_eq!(messages[1].reply_to_thumb.as_deref(), Some("https://photo-stal-28.zdn.vn/t/abcd.jpg"));
+        assert_eq!(messages[2].reply_to_thumb, None);
     }
 
     #[test]

@@ -152,6 +152,8 @@ public struct MessageSnapshot: Codable, Identifiable, Hashable, Sendable {
     public var replyToID: String?
     public var replyToSender: String?
     public var replyToText: String?
+    /// Thumbnail of the quoted photo or video, drawn small beside the quote.
+    public var replyToThumbnail: String?
     public var linkURL: String?
     public var linkTitle: String?
     public var linkThumbnail: String?
@@ -172,7 +174,7 @@ public struct MessageSnapshot: Codable, Identifiable, Hashable, Sendable {
         case reactionDetails = "reaction_details"
         case senderID = "sender_id", senderName = "sender_name", isOutgoing = "is_outgoing"
         case messageType = "msg_type", imageURL = "image_url", fileURL = "file_url", fileName = "file_name"
-        case replyToID = "reply_to_id", replyToSender = "reply_to_sender", replyToText = "reply_to_text"
+        case replyToID = "reply_to_id", replyToSender = "reply_to_sender", replyToText = "reply_to_text", replyToThumbnail = "reply_to_thumb"
         case linkURL = "link_url", linkTitle = "link_title", linkThumbnail = "link_thumb", linkDescription = "link_desc", localPath = "local_path", card
         case stickerID = "sticker_id", stickerCategoryID = "sticker_cate_id", photoGroup = "photo_group"
     }
@@ -193,6 +195,7 @@ public struct MessageSnapshot: Codable, Identifiable, Hashable, Sendable {
         replyToID = try c.decodeIfPresent(String.self, forKey: .replyToID)
         replyToSender = try c.decodeIfPresent(String.self, forKey: .replyToSender)
         replyToText = try c.decodeIfPresent(String.self, forKey: .replyToText)
+        replyToThumbnail = try? c.decodeIfPresent(String.self, forKey: .replyToThumbnail)
         linkURL = try c.decodeIfPresent(String.self, forKey: .linkURL)
         linkTitle = try c.decodeIfPresent(String.self, forKey: .linkTitle)
         linkThumbnail = try c.decodeIfPresent(String.self, forKey: .linkThumbnail)
@@ -220,6 +223,7 @@ public struct MessageSnapshot: Codable, Identifiable, Hashable, Sendable {
         lhs.replyToID == rhs.replyToID &&
         lhs.replyToSender == rhs.replyToSender &&
         lhs.replyToText == rhs.replyToText &&
+        lhs.replyToThumbnail == rhs.replyToThumbnail &&
         lhs.linkURL == rhs.linkURL &&
         lhs.linkTitle == rhs.linkTitle &&
         lhs.linkThumbnail == rhs.linkThumbnail &&

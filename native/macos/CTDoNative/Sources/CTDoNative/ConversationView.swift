@@ -677,6 +677,9 @@ struct MessageRow: View, Equatable {
                     if let reply = message.replyToText, !reply.isEmpty {
                         HStack(spacing: 8) {
                             RoundedRectangle(cornerRadius: 2).fill(message.isOutgoing ? OutgoingBubble.current.textColor : Color.accentColor).frame(width: 3)
+                            if showThumbnails, let thumb = safeWebURL(message.replyToThumbnail) {
+                                QuoteThumbnail(url: thumb)
+                            }
                             VStack(alignment: .leading, spacing: 2) {
                                 if let name = message.replyToSender { Text(verbatim: name).font(.system(size: 12, weight: .semibold)).foregroundStyle(message.isOutgoing ? OutgoingBubble.current.textColor : Color.accentColor) }
                                 Text(verbatim: reply).font(.system(size: 12)).foregroundStyle(secondary).lineLimit(2)
@@ -757,5 +760,20 @@ struct MessageRow: View, Equatable {
     private var senderLine: some View {
         Text(verbatim: displayName).font(.system(size: 12.5, weight: .semibold)).foregroundStyle(nameColor).lineLimit(1)
             .onTapGesture { if isGroup { showingProfile = true } }
+    }
+}
+
+/// The small picture of a quoted photo or video inside a reply.
+struct QuoteThumbnail: View {
+    let url: URL
+    @State private var image: NSImage?
+    var body: some View {
+        ZStack {
+            if let image { Image(nsImage: image).resizable().scaledToFill() }
+            else { Color.primary.opacity(0.08); Image(systemName: "photo").font(.system(size: 12)).foregroundStyle(.secondary) }
+        }
+        .frame(width: 40, height: 40)
+        .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+        .task(id: url) { image = PhotoCache.shared.cached(url); if image == nil { image = try? await PhotoCache.shared.image(url) } }
     }
 }

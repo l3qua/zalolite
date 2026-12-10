@@ -279,7 +279,7 @@ impl PlatformState {
             },
             PlatformCommand::DownloadMedia{url,file_name,directory} => {
                 if self.download.as_ref().is_some_and(|task|!task.is_finished()){bail!(super::UserError("Một tệp đang được tải. Hãy chờ hoặc hủy lần tải trước."));}
-                validate_media_url(url,threads)?;
+                validate_media_url(url,threads,db_path)?;
                 let name=safe_file_name(file_name)?;let dir=PathBuf::from(directory);
                 if !dir.is_absolute() || !dir.is_dir(){bail!(super::UserError("Thư mục lưu không hợp lệ."));}
                 let destination=dir.join(&name);
@@ -608,7 +608,7 @@ fn safe_file_name(name: &str) -> Result<String> {
     }
     Ok(name.into())
 }
-fn validate_media_url(url: &str, threads: &[Thread]) -> Result<()> {
+fn validate_media_url(url: &str, threads: &[Thread], db_path: &str) -> Result<()> {
     let parsed =
         reqwest::Url::parse(url).map_err(|_| super::UserError("Địa chỉ tệp không hợp lệ."))?;
     if !matches!(parsed.scheme(), "http" | "https")
@@ -638,6 +638,11 @@ fn validate_media_url(url: &str, threads: &[Thread]) -> Result<()> {
                 || message.link_thumb.as_deref() == Some(url)
                 || message.sticker_image_url().as_deref() == Some(url)
         })
+        // Older pages of a chat are read from the store and are not all kept in memory.
+        && !(!db_path.is_empty()
+            && crate::store::MessageStore::open(db_path)
+                .and_then(|store| store.has_media_url(url))
+                .unwrap_or(false))
     {
         bail!(super::UserError(
             "Tệp không thuộc nội dung hội thoại đã tải."
@@ -871,8 +876,8 @@ mod tests {
         for name in ["../session.json", "a/b", "..", "a\\b", ""] {
             assert!(safe_file_name(name).is_err());
         }
-        assert!(validate_media_url("http://127.0.0.1/file", &[]).is_err());
-        assert!(validate_media_url("https://example.com/file", &[]).is_err());
+        assert!(validate_media_url("http://127.0.0.1/file", &[], "").is_err());
+        assert!(validate_media_url("https://example.com/file", &[], "").is_err());
     }
     #[tokio::test]
     async fn demo_never_opens_devices_or_files() {
