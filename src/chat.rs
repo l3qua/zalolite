@@ -35,6 +35,9 @@ pub struct ChatMessage {
     pub reply_to_sender: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_to_text: Option<String>,
+    /// Small preview of a quoted photo or video, drawn beside the quote like Zalo does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to_thumb: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reactions: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -362,6 +365,7 @@ impl ChatMessage {
         self.reply_to_id = None;
         self.reply_to_sender = None;
         self.reply_to_text = None;
+        self.reply_to_thumb = None;
     }
 
     /// Repair cached media metadata without changing captions or signed URL bytes.
@@ -1119,6 +1123,9 @@ pub fn merge_thread_into(
                 existing_msg.reply_to_id = msg.reply_to_id;
                 existing_msg.reply_to_sender = msg.reply_to_sender;
                 existing_msg.reply_to_text = msg.reply_to_text;
+            }
+            if existing_msg.reply_to_thumb.is_none() && msg.reply_to_thumb.is_some() {
+                existing_msg.reply_to_thumb = msg.reply_to_thumb;
             }
             if existing_msg.link_url.is_none() && msg.link_url.is_some() {
                 existing_msg.link_url = msg.link_url;
@@ -5602,6 +5609,148 @@ impl BoardPart {
     }
 }
 
+/// Address of the HTML page that holds a `chat.webcontent` broadcast: `params.pcItem.data_url`
+/// (the desktop layout), else `params.item.data_url`. Only pages on Zalo's zInstant host qualify.
+pub fn zinstant_page(content: &Value) -> Option<String> {
+    let content = match content {
+        Value::String(_) => json_field(Some(content))?,
+        other => other.clone(),
+    };
+    let params = json_field(content.get("params"))?;
+    ["pcItem", "item"].into_iter().find_map(|key| {
+        let item = json_field(params.get(key))?;
+        text_field(item.get("data_url")).filter(|url| url.starts_with(crate::endpoints::ZINSTANT_STATIC))
+    })
+}
+
+/// Give a broadcast saved before broadcasts had a card its card again, from the wire copy kept
+/// with the message. Returns whether a card was added.
+pub fn restore_webcontent_card(message: &mut ChatMessage) -> bool {
+    if message.card.is_some() {
+        return false;
+    }
+    let kind = message.wire_ref.original_type.as_ref().and_then(Value::as_str).unwrap_or_default();
+    if !kind.starts_with("chat.webcontent") {
+        return false;
+    }
+    let Some(page) = message.wire_ref.fields.get("content").and_then(zinstant_page) else {
+        return false;
+    };
+    message.card = Some(serde_json::json!({"kind":"board","page":page,"parts":[
+        {"title":message.text.trim(),"desc":null,"thumb":null,"url":null,"header":true}
+    ]}));
+    true
+}
+
+/// The zInstant page a broadcast card still waits for.
+pub fn webcontent_page_pending(message: &ChatMessage) -> Option<String> {
+    let card = message.card.as_ref()?;
+    (card.get("page_loaded").is_none()).then(|| card.get("page")?.as_str().map(str::to_string)).flatten()
+}
+
+/// Put a page's text and banner into the broadcast card that links it. Returns whether it changed.
+pub fn fill_webcontent_page(message: &mut ChatMessage, page: &str, text: Option<&str>, banner: Option<&str>) -> bool {
+    let Some(card) = message.card.as_mut() else { return false };
+    if card.get("page").and_then(Value::as_str) != Some(page) || card.get("page_loaded").is_some() {
+        return false;
+    }
+    if let Some(part) = card.get_mut("parts").and_then(Value::as_array_mut).and_then(|parts| parts.first_mut()) {
+        // Some templates open with the title again.
+        let title = part["title"].as_str().unwrap_or_default().trim().to_string();
+        let text = text.map(|text| match text.split_once('\n') {
+            Some((first, rest)) if first.trim() == title => rest,
+            _ if text.trim() == title => "",
+            _ => text,
+        }).filter(|text| !text.trim().is_empty());
+        part["desc"] = serde_json::json!(text);
+        part["thumb"] = serde_json::json!(banner);
+    }
+    card["page_loaded"] = serde_json::json!(true);
+    true
+}
+
+/// Text and banner picture of a zInstant page. Paragraphs come from the message block when the
+/// template has one, and never from its buttons; the banner is the first content picture in the
+/// page's styles (Zalo's design-system icons and fonts are skipped).
+pub fn zinstant_page_summary(html: &str) -> (Option<String>, Option<String>) {
+    fn strip_tags(text: &str) -> String {
+        let mut out = String::with_capacity(text.len());
+        let mut in_tag = false;
+        for ch in text.chars() {
+            match ch {
+                '<' => in_tag = true,
+                '>' if in_tag => in_tag = false,
+                _ if !in_tag => out.push(ch),
+                _ => {}
+            }
+        }
+        out
+    }
+    fn unescape(text: &str) -> String {
+        text.replace("&nbsp;", " ").replace("&quot;", "\"").replace("&#39;", "'").replace("&apos;", "'")
+            .replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
+    }
+    fn without_blocks(text: &str, open: &str, close: &str) -> String {
+        let mut out = String::with_capacity(text.len());
+        let mut rest = text;
+        while let Some(start) = rest.find(open) {
+            out.push_str(&rest[..start]);
+            match rest[start..].find(close) {
+                Some(end) => rest = &rest[start + end + close.len()..],
+                None => { rest = ""; break; }
+            }
+        }
+        out.push_str(rest);
+        out
+    }
+    let styles: String = {
+        let mut all = String::new();
+        let mut rest = html;
+        while let Some(start) = rest.find("<style") {
+            let Some(open_end) = rest[start..].find('>') else { break };
+            let body = &rest[start + open_end + 1..];
+            let end = body.find("</style>").unwrap_or(body.len());
+            all.push_str(&body[..end]);
+            all.push(' ');
+            rest = &body[end..];
+        }
+        all
+    };
+    let banner = styles.split("url(").skip(1).find_map(|tail| {
+        let url = tail.trim_start_matches(['"', '\'']);
+        let end = url.find(['"', '\'', ')']).unwrap_or(url.len());
+        let url = &url[..end];
+        let lower = url.to_ascii_lowercase();
+        let picture = [".jpg", ".jpeg", ".png", ".webp", ".gif"].iter().any(|ext| lower.split('?').next().unwrap_or("").ends_with(ext));
+        (url.starts_with("https://") && picture && !lower.contains("/zds/") && !lower.contains("/icon")).then(|| url.to_string())
+    });
+    let body = html.find("<body").map(|at| &html[at..]).unwrap_or(html);
+    let body = without_blocks(&without_blocks(body, "<script", "</script>"), "<style", "</style>");
+    let start = body.find("id=\"messages\"").unwrap_or(0);
+    let end = body.find("id=\"buttons\"").filter(|end| *end > start).unwrap_or(body.len());
+    let section = &body[start..end];
+    let mut paragraphs = Vec::new();
+    let mut rest = section;
+    while let Some(open) = rest.find("<p") {
+        let after = &rest[open + 2..];
+        if !after.starts_with(['>', ' ', '\n', '\t']) { rest = after; continue; }
+        let Some(gt) = after.find('>') else { break };
+        let inner = &after[gt + 1..];
+        let close = inner.find("</p>").unwrap_or(inner.len());
+        let text = unescape(&strip_tags(&inner[..close]));
+        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !text.is_empty() { paragraphs.push(text); }
+        rest = &inner[close..];
+    }
+    let mut text = String::new();
+    for paragraph in paragraphs {
+        if text.chars().count() > 900 { break; }
+        if !text.is_empty() { text.push('\n'); }
+        text.push_str(&paragraph);
+    }
+    ((!text.is_empty()).then_some(text), banner)
+}
+
 /// `chat.ecard` content (title, description, thumb, href) as a one-part card.
 pub fn ecard_board(content: &Value) -> Option<RichCard> {
     let parsed = match content {
@@ -6008,6 +6157,7 @@ fn parse_chat_message(it: &Value) -> Option<ChatMessage> {
         crate::ui::clock()
     };
 
+    let reply_to_thumb = it.get("quote").filter(|v| v.is_object()).and_then(quoted_attachment_thumb);
     let (reply_to_id, reply_to_sender, reply_to_text) =
         if let Some(q) = it.get("quote").filter(|v| v.is_object()) {
             let q_id = pick_str(q, &["cliMsgId", "globalMsgId", "msgId"]);
@@ -6082,6 +6232,15 @@ fn parse_chat_message(it: &Value) -> Option<ChatMessage> {
         }
         _ => {}
     }
+    // Zalo broadcasts carry only a title; the body is an HTML page the worker reads later and
+    // fills into this card (re-notes/95).
+    if card.is_none() && msg_type.starts_with("chat.webcontent") {
+        if let Some(page) = raw_content_val.and_then(zinstant_page) {
+            card = Some(serde_json::json!({"kind":"board","page":page,"parts":[
+                {"title":content.trim(),"desc":null,"thumb":null,"url":null,"header":true}
+            ]}));
+        }
+    }
 
     Some(ChatMessage {
         card,
@@ -6103,6 +6262,7 @@ fn parse_chat_message(it: &Value) -> Option<ChatMessage> {
         reply_to_id,
         reply_to_sender,
         reply_to_text,
+        reply_to_thumb,
         reactions: extract_reactions(it),
         is_pinned: false,
         is_starred: false,
@@ -6253,6 +6413,39 @@ pub fn local_delete_targets(item: &Value) -> Option<Vec<String>> {
         }
     }
     Some(ids)
+}
+
+/// The messages a recall (`chat.undo`) names. The recall arrives as its own message, with its own
+/// ID and the time of the recall; the recalled message is in its content (`globalMsgId`, `cliMsgId`).
+pub fn recall_targets(item: &Value) -> Option<Vec<String>> {
+    if !matches!(normalize_msg_type(item).as_str(), "chat.undo" | "undo" | "31") {
+        return None;
+    }
+    let content = item.get("content").or_else(|| item.get("message"));
+    let parsed = content
+        .and_then(Value::as_str)
+        .and_then(|text| serde_json::from_str::<Value>(text.trim()).ok());
+    let content = parsed.as_ref().or(content)?;
+    let ids: Vec<String> = ["globalMsgId", "cliMsgId"]
+        .into_iter()
+        .filter_map(|key| wire_identity(content.get(key)))
+        .collect();
+    (!ids.is_empty()).then_some(ids)
+}
+
+/// Mark the messages a recall names as recalled where they stand. Returns how many matched.
+fn apply_recall(messages: &mut [ChatMessage], targets: &[String]) -> usize {
+    let mut found = 0;
+    for message in messages.iter_mut() {
+        let named = targets.iter().any(|id| {
+            id == &message.id || (!message.client_message_id.is_empty() && id == &message.client_message_id)
+        });
+        if named {
+            message.mark_recalled();
+            found += 1;
+        }
+    }
+    found
 }
 
 /// Drop the messages a delete-for-me event names; returns the IDs to remove from storage.
@@ -6408,6 +6601,18 @@ fn merge_preview_batch(threads: &mut Vec<Thread>, resp: &Value, live: bool) -> V
                 }
                 continue;
             }
+            if let Some(targets) = recall_targets(m_val) {
+                // Recall the original in place. A recall of a message not loaded here adds nothing:
+                // shown on its own it would sit at the bottom, at the time of the recall.
+                if let Some((tid, _)) =
+                    extract_message_thread_id_ext(entry, m_val, is_grp, cloud_tid.as_deref())
+                {
+                    if let Some(index) = threads.iter().position(|thread| thread.id == tid) {
+                        apply_recall(&mut threads[index].messages, &targets);
+                    }
+                }
+                continue;
+            }
             let Some(parsed) = parse_chat_message(m_val) else {
                 continue;
             };
@@ -6434,15 +6639,14 @@ fn merge_preview_batch(threads: &mut Vec<Thread>, resp: &Value, live: bool) -> V
                     {
                         existing.id = parsed.id;
                     }
-                    if parsed.ts > 0 && existing.ts != parsed.ts {
+                    let recalled = parsed.text.trim() == RECALLED_TEXT;
+                    // A recall carries the time of the recall; the message keeps its own place.
+                    if parsed.ts > 0 && existing.ts != parsed.ts && !recalled {
                         existing.ts = parsed.ts;
                         existing.time = parsed.time;
                     }
-                    if parsed.text.trim() == "[Tin nhắn đã thu hồi]" {
-                        existing.text = "[Tin nhắn đã thu hồi]".to_string();
-                        existing.sticker_id = None;
-                        existing.link_url = None;
-                        existing.link_thumb = None;
+                    if recalled {
+                        existing.mark_recalled();
                     }
                     if existing.photo_layout.is_none() && parsed.photo_layout.is_some() {
                 existing.photo_layout = parsed.photo_layout.clone();
@@ -6456,6 +6660,9 @@ fn merge_preview_batch(threads: &mut Vec<Thread>, resp: &Value, live: bool) -> V
                         existing.reply_to_id = parsed.reply_to_id;
                         existing.reply_to_sender = parsed.reply_to_sender;
                         existing.reply_to_text = parsed.reply_to_text;
+                    }
+                    if existing.reply_to_thumb.is_none() && parsed.reply_to_thumb.is_some() {
+                        existing.reply_to_thumb = parsed.reply_to_thumb;
                     }
                     if existing.link_url.is_none() && parsed.link_url.is_some() {
                         existing.link_url = parsed.link_url;
@@ -6838,14 +7045,93 @@ pub fn is_voice_url(url: &str) -> bool {
 
 pub const VIDEO_TEXT: &str = "[Video]";
 
+/// Zalo on the phone keeps a sticker message as the code "[^<category>,<sticker>^]", and phone
+/// sync copies that text as is. Returns the category and sticker IDs.
+pub fn mobile_sticker_code(text: &str) -> Option<(u64, u64)> {
+    let inner = text.trim().strip_prefix("[^")?.strip_suffix("^]")?;
+    let (cate, id) = inner.split_once(',')?;
+    let cate = cate.trim().parse::<u64>().ok()?;
+    let id = id.trim().parse::<u64>().ok()?;
+    (id > 0).then_some((cate, id))
+}
+
+/// Parse the quote's `attach`, which Zalo sends as JSON text or as an object.
+fn quoted_attachment(quote: &Value) -> Option<Value> {
+    match quote.get("attach")? {
+        Value::String(text) if !text.trim().is_empty() => serde_json::from_str::<Value>(text).ok(),
+        value @ Value::Object(_) => Some(value.clone()),
+        _ => None,
+    }
+}
+
+/// Thumbnail of a quoted photo or video. Files and voice notes have none worth showing.
+fn quoted_attachment_thumb(quote: &Value) -> Option<String> {
+    let attach = quoted_attachment(quote)?;
+    let url = pick_str(&attach, &["href", "hdUrl", "normalUrl", "oriUrl", "url"]);
+    if url.as_deref().is_some_and(is_voice_url) {
+        return None;
+    }
+    let is_video = url.as_deref().is_some_and(is_video_url);
+    let thumb = pick_str(&attach, &["thumb", "thumbUrl"]).filter(|t| t.starts_with("http"));
+    let title = pick_str(&attach, &["title"]).filter(|t| !t.trim().is_empty());
+    if title.is_some() && !is_video && !thumb.as_deref().is_some_and(is_zalo_photo_cdn_url) {
+        return None;
+    }
+    thumb.or_else(|| url.filter(|u| !is_video && is_zalo_photo_cdn_url(u)))
+}
+
+/// Picture of a message, for a reply that quotes it: a photo's thumbnail, or a video's poster.
+pub fn message_quote_thumb(message: &ChatMessage) -> Option<String> {
+    let thumb = message.link_thumb.clone().filter(|t| t.starts_with("http"));
+    let url = message.link_url.as_deref();
+    if url.is_some_and(is_video_url) || message.link_src.as_deref() == Some("Video Zalo") {
+        return thumb;
+    }
+    let photo = message.link_src.as_deref() == Some("Hình ảnh Zalo")
+        || message.kind == crate::message_model::MessageKind::Photo
+        || url.is_some_and(is_zalo_photo_cdn_url) && message.link_desc.is_none();
+    if !photo {
+        return None;
+    }
+    thumb.or_else(|| url.filter(|u| is_zalo_photo_cdn_url(u)).map(str::to_string))
+}
+
+/// Give replies a picture of the photo they quote when that photo is in the same list. Stored
+/// history keeps only the quote's text, so this is how older replies get their thumbnail.
+pub fn fill_reply_thumbs(messages: &mut [ChatMessage]) {
+    let wanted: Vec<(usize, String)> = messages
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| m.reply_to_thumb.is_none())
+        .filter_map(|(i, m)| m.reply_to_id.clone().filter(|id| !id.is_empty()).map(|id| (i, id)))
+        .collect();
+    if wanted.is_empty() {
+        return;
+    }
+    let pictures: std::collections::HashMap<&str, String> = messages
+        .iter()
+        .filter_map(|m| message_quote_thumb(m).map(|thumb| (m, thumb)))
+        .flat_map(|(m, thumb)| {
+            [m.id.as_str(), m.client_message_id.as_str()]
+                .into_iter()
+                .filter(|id| !id.is_empty())
+                .map(move |id| (id, thumb.clone()))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let found: Vec<(usize, String)> = wanted
+        .into_iter()
+        .filter_map(|(i, id)| pictures.get(id.as_str()).map(|thumb| (i, thumb.clone())))
+        .collect();
+    for (i, thumb) in found {
+        messages[i].reply_to_thumb = Some(thumb);
+    }
+}
+
 /// Label for a quoted message that has no text of its own, as Zalo shows it ("[Hình ảnh]",
 /// "[Video]", "[Tập tin] name"). The quote's `attach` holds the attachment as JSON text or an object.
 fn quoted_attachment_label(quote: &Value) -> Option<String> {
-    let attach = match quote.get("attach")? {
-        Value::String(text) if !text.trim().is_empty() => serde_json::from_str::<Value>(text).ok()?,
-        value @ Value::Object(_) => value.clone(),
-        _ => return None,
-    };
+    let attach = quoted_attachment(quote)?;
     let url = pick_str(&attach, &["href", "hdUrl", "normalUrl", "oriUrl", "url"]);
     let thumb = pick_str(&attach, &["thumb", "thumbUrl"]);
     let title = pick_str(&attach, &["title"]).filter(|t| !t.trim().is_empty());
@@ -8240,6 +8526,29 @@ mod tests {
     }
 
     #[test]
+    fn a_recall_from_someone_else_marks_the_original_where_it_stands() {
+        let sent = json!({"data":[{"idTo":"u1","messages":[
+            {"msgId":"201","cliMsgId":"9201","content":"Lâm ko","ts":1729501000000_i64,"uidFrom":"u1"},
+            {"msgId":"202","content":"là nấu t","ts":1729501060000_i64,"uidFrom":"u1"}
+        ]}]});
+        let mut threads = vec![sample_thread("u1")];
+        merge_live_previews(&mut threads, &sent);
+        let recall = json!({"data":[{"idTo":"u1","messages":[
+            {"msgId":"299","msgType":"chat.undo","ts":1729501180000_i64,"uidFrom":"u1",
+             "content":{"globalMsgId":"201","cliMsgId":"9201","deleteMsg":1}}
+        ]}]});
+        merge_live_previews(&mut threads, &recall);
+        let messages = &threads[0].messages;
+        assert_eq!(messages.len(), 2, "the recall adds no row of its own");
+        assert_eq!(messages[0].id, "201");
+        assert_eq!(messages[0].text, RECALLED_TEXT);
+        assert_eq!(messages[0].ts, 1729501000000);
+        assert_eq!(messages[1].text, "là nấu t");
+        let as_text = json!({"msgType":"chat.undo","content":"{\"globalMsgId\":201}"});
+        assert_eq!(recall_targets(&as_text), Some(vec!["201".to_string()]));
+    }
+
+    #[test]
     fn merge_live_previews_respects_read_points_and_new_conversations() {
         let mut threads = Vec::new();
         let batch = json!({"data":{"clearUnreads":[{"idTo":"u1","lastMsgId":"100"}],
@@ -9255,6 +9564,16 @@ mod send_identity_tests {
     }
 
     #[test]
+    fn phone_sticker_codes_name_the_sticker() {
+        assert_eq!(mobile_sticker_code("[^10293,21285^]"), Some((10293, 21285)));
+        assert_eq!(mobile_sticker_code(" [^0,3^] "), Some((0, 3)));
+        assert_eq!(mobile_sticker_code("[^a,3^]"), None);
+        assert_eq!(mobile_sticker_code("xem [^1,2^]"), None);
+        let message = ChatMessage { sticker_id: Some(3), sticker_cate_id: Some(0), ..Default::default() };
+        assert!(message.sticker_image_url().unwrap().ends_with("/default/thumb/3.png"));
+    }
+
+    #[test]
     fn a_reply_to_a_photo_keeps_its_quote() {
         let reply = json!({
             "msgId": "9003", "uidFrom": "42", "idTo": "0", "ts": "1700000000000", "msgType": "webchat",
@@ -9266,6 +9585,26 @@ mod send_identity_tests {
         let msg = parse_chat_message(&reply).unwrap();
         assert_eq!(msg.reply_to_sender.as_deref(), Some("Lê Dũng Bá"));
         assert_eq!(msg.reply_to_text.as_deref(), Some("[Hình ảnh]"));
+        assert_eq!(msg.reply_to_thumb.as_deref(), Some("https://photo-stal-28.zdn.vn/t/abcd.jpg"));
+    }
+
+    #[test]
+    fn stored_replies_borrow_the_quoted_photo_from_the_thread() {
+        let photo = ChatMessage {
+            id: "8800".into(),
+            client_message_id: "1700".into(),
+            text: "[Hình ảnh]".into(),
+            link_url: Some("https://photo-stal-28.zdn.vn/h/abcd.jpg".into()),
+            link_thumb: Some("https://photo-stal-28.zdn.vn/t/abcd.jpg".into()),
+            link_src: Some("Hình ảnh Zalo".into()),
+            ..Default::default()
+        };
+        let reply = ChatMessage { id: "9003".into(), reply_to_id: Some("1700".into()), ..Default::default() };
+        let text_reply = ChatMessage { id: "9004".into(), reply_to_id: Some("9003".into()), ..Default::default() };
+        let mut messages = vec![photo, reply, text_reply];
+        fill_reply_thumbs(&mut messages);
+        assert_eq!(messages[1].reply_to_thumb.as_deref(), Some("https://photo-stal-28.zdn.vn/t/abcd.jpg"));
+        assert_eq!(messages[2].reply_to_thumb, None);
     }
 
     #[test]
@@ -9485,6 +9824,60 @@ mod rich_card_tests {
         assert_eq!(card["parts"][0]["thumb"], "https://s.zalo.example/e.jpg");
         assert!(card["parts"][0]["url"].is_null());
         assert!(message.link_src.is_none());
+    }
+}
+
+#[cfg(test)]
+mod webcontent_tests {
+    use super::*;
+    use serde_json::json;
+
+    const PAGE: &str = "https://zinst-stc.zadn.vn/static/3m/1/20261123/abc?data=html";
+
+    fn broadcast() -> Value {
+        let params = json!({"item":{"data_url":"https://zinst-stc.zadn.vn/static/3m/1/x/mobile"},
+            "pcItem": json!({"data_url": PAGE}).to_string(),
+            "customMsg":{"msg":{"vi":"✨ Mừng ngày Văn hóa Việt Nam"}}});
+        json!({"msgId":"5","uidFrom":"7","ts":1,"msgType":"chat.webcontent",
+               "content":{"title":"","description":"","href":"","thumb":"","action":"","childnumber":0,
+                          "params":params.to_string()}})
+    }
+
+    #[test]
+    fn broadcasts_get_a_card_that_waits_for_their_page() {
+        let mut message = parse_chat_message(&broadcast()).unwrap();
+        let card = message.card.clone().unwrap();
+        assert_eq!(card["kind"], "board");
+        assert_eq!(card["page"], PAGE);
+        assert_eq!(webcontent_page_pending(&message).as_deref(), Some(PAGE));
+        assert!(fill_webcontent_page(&mut message, PAGE, Some("Chào mừng"), Some("https://res.example.vn/b.jpg")));
+        let card = message.card.as_ref().unwrap();
+        assert_eq!(card["parts"][0]["desc"], "Chào mừng");
+        assert_eq!(card["parts"][0]["thumb"], "https://res.example.vn/b.jpg");
+        assert_eq!(webcontent_page_pending(&message), None);
+        assert!(!fill_webcontent_page(&mut message, PAGE, Some("again"), None));
+
+        let mut old = ChatMessage { text: "✨ Mừng ngày".into(), wire_ref: crate::message_model::WireMessageRef::from_raw(&broadcast()), ..Default::default() };
+        assert!(restore_webcontent_card(&mut old));
+        assert_eq!(webcontent_page_pending(&old).as_deref(), Some(PAGE));
+    }
+
+    #[test]
+    fn pages_on_other_hosts_are_ignored() {
+        let content = json!({"params": json!({"pcItem":{"data_url":"https://example.com/page"}}).to_string()});
+        assert_eq!(zinstant_page(&content), None);
+    }
+
+    #[test]
+    fn a_page_summary_keeps_the_message_and_drops_buttons_and_icons() {
+        let html = r#"<html><head><style>.a{background-image:url("https://res-zalo.zadn.vn/zds/v1/zds_ic_x.png")}
+            .b{background-image:url(https://res-zalo.zadn.vn/upload/media/2026/banner.png)}</style></head>
+            <body><script>var p="<p>no</p>";</script><div id="banner"></div><div id="messages">
+            <p class="message"> Chào mừng &amp; tôn vinh: </p><p class="m"><span>• Bộ sticker</span><span>: vui</span></p>
+            </div><div id="buttons"><p class="title_button">Tải bộ sticker</p></div></body></html>"#;
+        let (text, banner) = zinstant_page_summary(html);
+        assert_eq!(text.as_deref(), Some("Chào mừng & tôn vinh:\n• Bộ sticker: vui"));
+        assert_eq!(banner.as_deref(), Some("https://res-zalo.zadn.vn/upload/media/2026/banner.png"));
     }
 }
 

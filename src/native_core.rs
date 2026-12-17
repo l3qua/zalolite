@@ -465,6 +465,8 @@ struct MessageDto {
     reply_to_id: Option<String>,
     reply_to_sender: Option<String>,
     reply_to_text: Option<String>,
+    /// Thumbnail of the quoted photo or video, when the quote is one.
+    reply_to_thumb: Option<String>,
     sticker_id: Option<u64>,
     sticker_cate_id: Option<u64>,
     sticker_type: Option<u32>,
@@ -829,6 +831,7 @@ fn message_dto(message: &ChatMessage, own_uid: &str) -> MessageDto {
             None if has_quote => Some("[Tin nhắn]".into()),
             other => other,
         },
+        reply_to_thumb: if has_quote { web_url(hydrated.reply_to_thumb.as_deref()) } else { None },
         sticker_id: hydrated.sticker_id,
         sticker_cate_id: hydrated.sticker_cate_id,
         sticker_type: hydrated.sticker_type,
@@ -1187,6 +1190,24 @@ impl Core {
     }
 
     /// This account's UIN, which Zalo's reaction snapshots write as `"0"`.
+    /// Give broadcast messages their card and ask for the pages they still wait for.
+    fn request_pages(&mut self) {
+        let account = self.own_uid();
+        if self.demo || account.is_empty() {
+            return;
+        }
+        let mut urls = Vec::new();
+        for message in self.threads.iter_mut().flat_map(|thread| thread.messages.iter_mut()) {
+            chat::restore_webcontent_card(message);
+            if let Some(url) = chat::webcontent_page_pending(message) {
+                urls.push(url);
+            }
+        }
+        if !urls.is_empty() {
+            self.platform.fetch_pages(self.session.http.clone(), &account, urls);
+        }
+    }
+
     fn own_uid(&self) -> String {
         self.session.login.as_ref().map(|login| login.uin.clone()).unwrap_or_default()
     }
@@ -1700,6 +1721,7 @@ impl Core {
             client_message_id: client_id.to_string(),
             reply_to_id: quoted.as_ref().map(|message| message.id.clone()),
             reply_to_sender: quoted.as_ref().map(|message| message.sender.clone()),
+            reply_to_thumb: quoted.as_ref().and_then(chat::message_quote_thumb),
             reply_to_text: quoted.map(|message| message.text),
             mentions: mention_info
                 .as_deref()
@@ -2610,6 +2632,7 @@ pub async fn run_stdio(demo: bool) -> Result<()> {
     let mut watch_task: Option<tokio::task::JoinHandle<()>> = None;
     loop {
         core.update_history_context(history_generation);
+        core.request_pages();
         tokio::select! {
             biased;
             page = history_loaded_rx.recv(), if !history_loaded_rx.is_closed() => {
@@ -2807,12 +2830,27 @@ pub async fn run_stdio(demo: bool) -> Result<()> {
                 core.persist_best_effort().await?;
             }
             update = platform_rx.recv() => {
-                if let Some(platform::PlatformUpdate::Threads { account, threads })=update {
-                    if core.logged_in() && core.session.login.as_ref().is_some_and(|login|login.uin==account) {
-                        merge_threads(&mut core.threads,threads);
-                        core.persist_best_effort().await?;
-                        core.publish().await?;
+                match update {
+                    Some(platform::PlatformUpdate::Threads { account, threads }) => {
+                        if core.logged_in() && core.session.login.as_ref().is_some_and(|login|login.uin==account) {
+                            merge_threads(&mut core.threads,threads);
+                            core.persist_best_effort().await?;
+                            core.publish().await?;
+                        }
                     }
+                    Some(platform::PlatformUpdate::Page { account, url, text, banner }) => {
+                        if core.logged_in() && core.own_uid() == account {
+                            let mut changed = false;
+                            for message in core.threads.iter_mut().flat_map(|thread| thread.messages.iter_mut()) {
+                                changed |= chat::fill_webcontent_page(message, &url, text.as_deref(), banner.as_deref());
+                            }
+                            if changed {
+                                core.persist_best_effort().await?;
+                                core.publish().await?;
+                            }
+                        }
+                    }
+                    None => {}
                 }
             }
             watched = watch_rx.recv() => {

@@ -1,4 +1,5 @@
 import SwiftUI
+import WebKit
 import NativeBridge
 
 /// Official-account card (Zalo notices, `chat.list.action` and `chat.ecard`), read from the
@@ -12,6 +13,8 @@ struct BoardCardInfo: Equatable {
         let header: Bool
     }
     let parts: [Part]
+    /// The full page of a Zalo broadcast (`chat.webcontent`); the card shows its summary.
+    let page: URL?
 
     init?(_ message: MessageSnapshot) {
         guard message.card?["kind"]?.string == "board", case .array(let items)? = message.card?["parts"] else { return nil }
@@ -24,6 +27,7 @@ struct BoardCardInfo: Equatable {
         }
         guard !parts.isEmpty else { return nil }
         self.parts = parts
+        page = safeWebURL(message.card?["page"]?.string)
     }
 }
 
@@ -60,7 +64,11 @@ struct BoardCard: View {
                         .fixedSize(horizontal: false, vertical: true)
                     if let detail = part.detail {
                         Text(verbatim: detail).font(.system(size: 12.5)).foregroundStyle(.secondary)
+                            .lineLimit(info.page == nil ? nil : 12)
                             .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                    }
+                    if info.page != nil, part.header {
+                        Text("Xem đầy đủ").font(.system(size: 12.5, weight: .medium)).foregroundStyle(Color.accentColor)
                     }
                     if last {
                         Text(time, format: .dateTime.hour().minute()).font(.system(size: 10)).monospacedDigit().foregroundStyle(.secondary)
@@ -73,8 +81,8 @@ struct BoardCard: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .disabled(part.url == nil)
-        .help(part.url?.absoluteString ?? "")
+        .disabled(part.url == nil && info.page == nil)
+        .help(part.url?.absoluteString ?? (info.page == nil ? "" : "Xem đầy đủ"))
         .contextMenu { menu(part) }
     }
 
@@ -120,5 +128,65 @@ struct BoardCard: View {
 
     private func open(_ part: BoardCardInfo.Part) {
         if let url = part.url { NSWorkspace.shared.open(url) }
+        else if part.header, let page = info.page { BroadcastPageWindow.show(page, title: part.title) }
+    }
+}
+
+/// A Zalo broadcast page in its own window, as Zalo PC draws it. The page is Zalo's static HTML; it
+/// runs no scripts here, and links it holds open in the browser.
+@MainActor final class BroadcastPageWindow: NSObject, WKNavigationDelegate {
+    private static var open: [URL: BroadcastPageWindow] = [:]
+    private let window: NSWindow
+    private let web: WKWebView
+    private let page: URL
+
+    static func show(_ page: URL, title: String) {
+        if let existing = open[page] { existing.window.makeKeyAndOrderFront(nil); return }
+        let controller = BroadcastPageWindow(page: page, title: title)
+        open[page] = controller
+        controller.window.center()
+        controller.window.makeKeyAndOrderFront(nil)
+        controller.load()
+    }
+
+    private init(page: URL, title: String) {
+        self.page = page
+        let configuration = WKWebViewConfiguration()
+        configuration.defaultWebpagePreferences.allowsContentJavaScript = false
+        configuration.websiteDataStore = .nonPersistent()
+        web = WKWebView(frame: NSRect(x: 0, y: 0, width: 400, height: 640), configuration: configuration)
+        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 640),
+                          styleMask: [.titled, .closable, .resizable, .miniaturizable], backing: .buffered, defer: false)
+        super.init()
+        window.title = title
+        window.isReleasedWhenClosed = false
+        window.contentView = web
+        web.navigationDelegate = self
+        NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: window, queue: .main) { _ in
+            MainActor.assumeIsolated { BroadcastPageWindow.open[page] = nil }
+        }
+    }
+
+    /// Zalo serves the page as a download, so it is read here and handed to the view as HTML.
+    private func load() {
+        let page = self.page
+        Task { [weak self] in
+            let html: String?
+            do {
+                let (data, response) = try await URLSession.shared.data(from: page)
+                let ok = (response as? HTTPURLResponse).map { (200..<300).contains($0.statusCode) } ?? false
+                html = ok && data.count <= 2_000_000 ? String(decoding: data, as: UTF8.self) : nil
+            } catch { html = nil }
+            guard let self else { return }
+            if let html { self.web.loadHTMLString(html, baseURL: page) }
+            else { self.web.loadHTMLString("<p style='font:13px -apple-system;color:gray;padding:24px'>Không tải được nội dung. Hãy thử lại sau.</p>", baseURL: nil) }
+        }
+    }
+
+    func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction, decisionHandler: @escaping @MainActor (WKNavigationActionPolicy) -> Void) {
+        // The page itself loads in place; anything the reader clicks opens in the browser.
+        if action.navigationType == .other { decisionHandler(.allow); return }
+        if let url = action.request.url, url.scheme == "https" || url.scheme == "http" { NSWorkspace.shared.open(url) }
+        decisionHandler(.cancel)
     }
 }

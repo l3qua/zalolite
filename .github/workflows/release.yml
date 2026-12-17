@@ -27,16 +27,14 @@ env:
   CTDOZLITE_SWIFT_BUILD_SYSTEM: native
 
 jobs:
-  build:
-    runs-on: macos-26
+  version:
+    runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
-          fetch-depth: 0
-
       - name: Read the version
         id: version
         run: |
@@ -50,33 +48,68 @@ jobs:
             test -f "docs/releases/v$version.md" || { echo "::error::Missing docs/releases/v$version.md"; exit 1; }
           fi
 
+  # Both editions build at the same time on their own runners. Rust and Swift tests are not repeated
+  # here: the "Zalolite native macOS" workflow runs them on the same commit when it reaches main.
+  build:
+    needs: version
+    runs-on: macos-26
+    strategy:
+      matrix:
+        edition: [macos, macos13]
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
       - uses: Swatinem/rust-cache@v2
         with:
+          key: ${{ matrix.edition }}
           cache-on-failure: true
 
-      - name: Run Rust tests
-        run: cargo test --locked
-      - name: Run Swift tests
-        run: swift test --build-system native --package-path native/macos/CTDoNative --scratch-path target/swift-native --configuration release --disable-sandbox
-
       - name: Build the macOS 14 edition
-        run: bash packaging/package-native-macos.sh
-      - name: Build the macOS 13 edition
-        run: bash packaging/package-native-macos.sh --macos13
-      - name: Check the worker
+        if: matrix.edition == 'macos'
         run: |
+          bash packaging/package-native-macos.sh
           CTDOZLITE_TEST_CORE="$PWD/dist/Zalolite.app/Contents/Helpers/ctdozlite-core" python3 tests/native_core_stdio.py
           python3 tests/native_worker_ownership.py dist/Zalolite.app/Contents/Helpers/ctdozlite-core
+          ditto -c -k --keepParent dist/Zalolite.app "$RUNNER_TEMP/app.zip"
+      - name: Build the macOS 13 edition
+        if: matrix.edition == 'macos13'
+        run: |
+          bash packaging/package-native-macos.sh --macos13
+          ditto -c -k --keepParent dist/macos13/Zalolite.app "$RUNNER_TEMP/app.zip"
 
-      - name: Make the release files
-        run: sh packaging/make-native-release.sh
-
+      # Zipped with ditto so the signature, symlinks and permissions survive the artifact store.
       - uses: actions/upload-artifact@v6
         with:
-          name: zalolite-${{ steps.version.outputs.version }}
+          name: app-${{ matrix.edition }}
+          path: ${{ runner.temp }}/app.zip
+          if-no-files-found: error
+
+  files:
+    needs: [version, build]
+    runs-on: macos-26
+    outputs:
+      version: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v6
+        with:
+          pattern: app-*
+          path: ${{ runner.temp }}/apps
+      - name: Make the release files
+        run: |
+          mkdir -p dist/macos13
+          ditto -x -k "$RUNNER_TEMP/apps/app-macos/app.zip" dist
+          ditto -x -k "$RUNNER_TEMP/apps/app-macos13/app.zip" dist/macos13
+          sh packaging/make-native-release.sh
+      - uses: actions/upload-artifact@v6
+        with:
+          name: zalolite-${{ needs.version.outputs.version }}
           path: |
             dist/Zalolite-*.dmg
             dist/Zalolite-*.zip
@@ -84,7 +117,7 @@ jobs:
           if-no-files-found: error
 
   publish:
-    needs: build
+    needs: files
     if: github.ref_type == 'tag' || inputs.publish
     runs-on: ubuntu-latest
     permissions:
@@ -96,12 +129,12 @@ jobs:
           fetch-depth: 0
       - uses: actions/download-artifact@v6
         with:
-          name: zalolite-${{ needs.build.outputs.version }}
+          name: zalolite-${{ needs.files.outputs.version }}
           path: dist
       - name: Create the GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ needs.build.outputs.version }}
+          VERSION: ${{ needs.files.outputs.version }}
         run: |
           # Checkout leaves a lightweight copy of the tag; fetch the annotated one to read its message.
           git fetch --force origin "refs/tags/v$VERSION:refs/tags/v$VERSION"
@@ -112,10 +145,10 @@ jobs:
             dist/Zalolite-*.dmg dist/Zalolite-*.zip dist/SHA256SUMS.txt
 
   homebrew:
-    needs: [build, publish]
+    needs: [files, publish]
     runs-on: macos-latest
     env:
-      VERSION: ${{ needs.build.outputs.version }}
+      VERSION: ${{ needs.files.outputs.version }}
     steps:
       - name: Check for the tap key
         id: key

@@ -5,10 +5,10 @@ import NativeBridge
 struct FeatureSectionSidebar: View {
  @EnvironmentObject var store: AppStore
  var body: some View {
-  VStack(alignment: .leading, spacing: 14) {
+  VStack(alignment: .leading, spacing: 8) {
    Button { store.workspaceSection = .messages } label: { Label("Tin nhắn", systemImage: "chevron.left").font(.callout.weight(.medium)) }
     .buttonStyle(.plain).foregroundStyle(.tint).help("Quay lại danh sách tin nhắn")
-   Text(store.workspaceSection == .contacts ? "Danh bạ" : "Đã lưu").font(.title2.bold())
+   Text(store.workspaceSection == .contacts ? "Danh bạ" : "Đã lưu").font(.title3.bold())
    if store.workspaceSection == .contacts {
     VStack(alignment: .leading, spacing: 2) {
      ForEach(ContactSection.allCases) { section in
@@ -24,7 +24,7 @@ struct FeatureSectionSidebar: View {
           .foregroundStyle(.white).padding(.horizontal, 7).padding(.vertical, 2).background(Color.red, in: Capsule())
         }
        }
-       .padding(.horizontal, 12).padding(.vertical, 9)
+       .padding(.horizontal, 12).padding(.vertical, 7)
        .foregroundStyle(Color(nsColor: .labelColor))
        .background { if selected { Capsule().fill(Color.accentColor.opacity(0.16)) } }
        .contentShape(Capsule())
@@ -32,7 +32,7 @@ struct FeatureSectionSidebar: View {
      }
     }.padding(.horizontal, -6)
     Button { store.showingContactLookup = true } label: { Label("Tìm bạn mới…", systemImage: "magnifyingglass").padding(.horizontal, 4) }
-     .glassButton().controlSize(.large).disabled(!store.supports("lookup_phone")).padding(.top, 4)
+     .glassButton().controlSize(.large).disabled(!store.supports("lookup_phone")).padding(.top, 2)
    } else {
     Label("Đánh dấu và ghim trên máy", systemImage: "bookmark")
     Label("Nhắc hẹn riêng", systemImage: "bell.badge")
@@ -41,7 +41,7 @@ struct FeatureSectionSidebar: View {
    Spacer()
    Text(verbatim: store.session.name).font(.headline)
    Text(verbatim: store.connection).font(.caption).foregroundStyle(.secondary)
-  }.padding(18).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+  }.padding(.horizontal, 18).padding(.vertical, 12).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
  }
 }
 
@@ -112,8 +112,7 @@ struct ContactsWorkspace: View {
  var listBusy: Bool { !store.busy.isDisjoint(with: ["list_contacts", "list_groups", "list_friend_requests", "list_group_invitations", "list_blocked_contacts"]) }
  @State private var hoveredRow: String?
  var body: some View {
-  VStack(alignment: .leading, spacing: 16) {
-   header
+  VStack(alignment: .leading, spacing: 12) {
    controls
    if let command = sectionCommand, store.features.partialLists.contains(command) {
     Label("Mới tải trang đầu, danh sách có thể chưa đủ.", systemImage: "info.circle").font(.caption).foregroundStyle(.secondary)
@@ -147,25 +146,12 @@ struct ContactsWorkspace: View {
      }.padding(28).platter(RoundedRectangle(cornerRadius: 26, style: .continuous))
     }
    }
-  }.padding(.horizontal, 28).padding(.top, 22).frame(maxWidth: .infinity, maxHeight: .infinity)
+  }.padding(.horizontal, 24).padding(.top, 14).frame(maxWidth: .infinity, maxHeight: .infinity)
+   // The pane has no toolbar of its own, so the search row sits at the top edge like the conversation header.
+   .ignoresSafeArea(.container, edges: .top)
    .onValueChange(of: store.contactSection) { _, _ in query = ""; reload() }.onAppear { reload() }
  }
- var header: some View {
-  HStack(alignment: .center, spacing: 10) {
-   VStack(alignment: .leading, spacing: 2) {
-    Text(section.rawValue).font(.largeTitle.bold()).lineLimit(1).minimumScaleFactor(0.7)
-    Text(countText).font(.callout).foregroundStyle(.secondary).monospacedDigit()
-   }.layoutPriority(1)
-   Spacer(minLength: 8)
-   HStack(spacing: 8) {
-    if sortable, store.supports("create_group") {
-     Button { store.showingCreateGroup = true } label: { Label("Tạo nhóm", systemImage: "person.3") }.glassButton().fixedSize()
-    }
-    Button { reload(force: true) } label: { Image(systemName: "arrow.clockwise").frame(width: 16) }.glassButton()
-     .help("Tải lại danh sách từ Zalo").accessibilityLabel("Làm mới").disabled(listBusy)
-   }.controlSize(.large).glassGroup()
-  }
- }
+ /// One row: search, count and actions. The section name is already on the left, so no title here.
  var controls: some View {
   HStack(spacing: 10) {
    HStack(spacing: 8) {
@@ -174,12 +160,20 @@ struct ContactsWorkspace: View {
     if !query.isEmpty {
      Button { query = "" } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(.tertiary) }.buttonStyle(.plain).accessibilityLabel("Xóa tìm kiếm")
     }
-   }.padding(.horizontal, 14).padding(.vertical, 9).nativeGlass(18).frame(maxWidth: 360)
-   if sortable {
-    Button { ascending.toggle() } label: { Label(ascending ? "A–Z" : "Z–A", systemImage: "arrow.up.arrow.down") }
-     .glassButton().controlSize(.large).fixedSize().help("Đổi thứ tự sắp xếp")
-   }
-   Spacer(minLength: 0)
+   }.padding(.horizontal, 14).padding(.vertical, 8).nativeGlass(18).frame(maxWidth: 420)
+   Text(countText).font(.callout).foregroundStyle(.secondary).monospacedDigit().lineLimit(1).fixedSize()
+   Spacer(minLength: 4)
+   HStack(spacing: 8) {
+    if sortable {
+     Button { ascending.toggle() } label: { Label(ascending ? "A–Z" : "Z–A", systemImage: "arrow.up.arrow.down") }
+      .glassButton().fixedSize().help("Đổi thứ tự sắp xếp")
+    }
+    if sortable, store.supports("create_group") {
+     Button { store.showingCreateGroup = true } label: { Label("Tạo nhóm", systemImage: "person.3") }.glassButton().fixedSize()
+    }
+    Button { reload(force: true) } label: { Image(systemName: "arrow.clockwise").frame(width: 16) }.glassButton()
+     .help("Tải lại danh sách từ Zalo").accessibilityLabel("Làm mới").disabled(listBusy)
+   }.controlSize(.large).glassGroup()
   }
  }
  @ViewBuilder func contactRow(_ row: FeatureRow, first: Bool, last: Bool) -> some View {

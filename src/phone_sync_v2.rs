@@ -472,6 +472,17 @@ pub fn to_stored_messages(
         }
     }
     let own = own_global_id().lock().map(|o| o.clone()).unwrap_or_default();
+    // Phone message types that arrive without text are not labelled yet; record which they are
+    // (type numbers and counts only) so they can be mapped later.
+    let mut unlabelled: std::collections::BTreeMap<i32, usize> = Default::default();
+    for m in &messages {
+        if history_sync::mobile_message_label(m.msg_type as i64, m.content.trim()).1.is_empty() {
+            *unlabelled.entry(m.msg_type).or_default() += 1;
+        }
+    }
+    if !unlabelled.is_empty() {
+        log(&format!("unlabelled phone message types {unlabelled:?}"));
+    }
     messages
         .into_iter()
         .filter(|m| m.timestamp > 0)

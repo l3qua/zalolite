@@ -211,6 +211,24 @@ impl MessageStore {
         Ok(())
     }
 
+    /// Whether a stored message carries this exact media or file link.
+    pub fn has_media_url(&self, url: &str) -> Result<bool> {
+        if url.is_empty() {
+            return Ok(false);
+        }
+        let mut statement = self
+            .conn
+            .prepare_cached("SELECT raw_json FROM messages WHERE instr(raw_json, ?1) > 0 LIMIT 20")?;
+        let rows = statement.query_map(params![url], |row| row.get::<_, String>(0))?;
+        for raw in rows.flatten() {
+            let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) else { continue };
+            if ["link_url", "link_thumb"].iter().any(|key| value.get(*key).and_then(serde_json::Value::as_str) == Some(url)) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Keep a recalled message in place with the recall notice, as Zalo does. The stored payload
     /// is dropped so its photo, file or link is not shown again on the next load.
     pub fn mark_recalled(&mut self, thread_id: &str, msg_id: &str) -> Result<()> {
@@ -560,6 +578,7 @@ impl MessageStore {
                 let mut reply_to_id = None;
                 let mut reply_to_sender = None;
                 let mut reply_to_text = None;
+                let mut reply_to_thumb = None;
                 let mut reactions = Vec::new();
                 let mut reaction_summaries: Vec<crate::reactions::ReactionSummary> = Vec::new();
                 let mut local_path: Option<String> = None;
@@ -596,6 +615,10 @@ impl MessageStore {
                             .map(str::to_string);
                         reply_to_text = val
                             .get("reply_to_text")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string);
+                        reply_to_thumb = val
+                            .get("reply_to_thumb")
                             .and_then(|v| v.as_str())
                             .map(str::to_string);
                         if let Some(arr) = val.get("reactions").and_then(|v| v.as_array()) {
@@ -648,6 +671,15 @@ impl MessageStore {
                         mentions = crate::chat::wire_mentions(val.get("mentions"));
                     }
                 }
+                // Phone sync stores a sticker as its code "[^category,sticker^]"; show the sticker.
+                let sm = match crate::chat::mobile_sticker_code(&sm.text) {
+                    Some((cate, id)) if sticker_id.is_none() => {
+                        sticker_id = Some(id);
+                        sticker_cate_id = Some(cate);
+                        StoredMessage { text: "[Nhãn dán]".into(), ..sm }
+                    }
+                    _ => sm,
+                };
                 let cm = ChatMessage {
                     id: sm.msg_id,
                     sender: if !sm.sender_name.is_empty() {
@@ -676,6 +708,7 @@ impl MessageStore {
                     reply_to_id,
                     reply_to_sender,
                     reply_to_text,
+                    reply_to_thumb,
                     reactions,
                     reaction_summaries,
                     local_path,
@@ -705,6 +738,9 @@ impl MessageStore {
                         existing.reply_to_id = cm.reply_to_id;
                         existing.reply_to_sender = cm.reply_to_sender;
                         existing.reply_to_text = cm.reply_to_text;
+                    }
+                    if existing.reply_to_thumb.is_none() && cm.reply_to_thumb.is_some() {
+                        existing.reply_to_thumb = cm.reply_to_thumb.clone();
                     }
                     if existing.card.is_none() && cm.card.is_some() {
                         existing.card = cm.card.clone();
@@ -738,6 +774,7 @@ impl MessageStore {
             }
             if !t.messages.is_empty() {
                 t.messages.sort_by_key(|m| m.ts);
+                crate::chat::fill_reply_thumbs(&mut t.messages);
                 if let Some(newest) = t.messages.last() {
                     if !newest.text.is_empty() {
                         t.preview = newest.text.replace('\n', " ");
@@ -774,6 +811,9 @@ impl From<&ChatMessage> for StoredMessage {
         }
         if let Some(ref rtext) = m.reply_to_text {
             meta.insert("reply_to_text".into(), serde_json::json!(rtext));
+        }
+        if let Some(ref rthumb) = m.reply_to_thumb {
+            meta.insert("reply_to_thumb".into(), serde_json::json!(rthumb));
         }
         if !m.reactions.is_empty() {
             meta.insert("reactions".into(), serde_json::json!(m.reactions));
@@ -815,6 +855,10 @@ impl From<&ChatMessage> for StoredMessage {
             if let Ok(value) = serde_json::to_value(&m.mentions) {
                 meta.insert("mentions".into(), value);
             }
+        }
+        if m.text == crate::chat::RECALLED_TEXT {
+            // Non-empty metadata makes `upsert_message` overwrite the stored text of the original.
+            meta.insert("recalled".into(), serde_json::json!(true));
         }
         let raw_json = if meta.is_empty() {
             String::new()
@@ -1701,6 +1745,47 @@ fn import_official_zalo_pc_db(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stored_file_links_are_found_exactly() {
+        let mut store = MessageStore::open(":memory:").unwrap();
+        let url = "https://f21-zfile.example.vn/x/report.xlsx?a=1&b=2";
+        store
+            .upsert_message(&StoredMessage {
+                msg_id: "file-1".into(),
+                thread_id: "thread-1".into(),
+                sender_id: "user-1".into(),
+                sender_name: "Example".into(),
+                text: "[Tập tin] report.xlsx".into(),
+                msg_type: "chat.text".into(),
+                ts: 1793467800000,
+                is_outgoing: false,
+                raw_json: serde_json::json!({"link_url": url, "link_src": "Tập tin Zalo"}).to_string(),
+            })
+            .unwrap();
+        assert!(store.has_media_url(url).unwrap());
+        assert!(!store.has_media_url("https://f21-zfile.example.vn/x/report.xlsx").unwrap());
+        assert!(!store.has_media_url("").unwrap());
+    }
+
+    #[test]
+    fn a_recall_overwrites_the_stored_original() {
+        let mut store = MessageStore::open(":memory:").unwrap();
+        let original = ChatMessage { id: "m-1".into(), text: "Lâm ko".into(), ts: 1793467800000, ..Default::default() };
+        let mut row = StoredMessage::from(&original);
+        row.thread_id = "thread-1".into();
+        store.upsert_message(&row).unwrap();
+        let mut recalled = original.clone();
+        recalled.mark_recalled();
+        let mut row = StoredMessage::from(&recalled);
+        row.thread_id = "thread-1".into();
+        store.upsert_message(&row).unwrap();
+        let text: String = store
+            .conn
+            .query_row("SELECT text FROM messages WHERE msg_id = 'm-1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(text, crate::chat::RECALLED_TEXT);
+    }
 
     #[test]
     fn local_time_when_hydrating_seconds_and_milliseconds() {

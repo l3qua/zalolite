@@ -107,6 +107,13 @@ pub(super) enum PlatformUpdate {
         account: String,
         threads: Vec<Thread>,
     },
+    /// Text and banner of a zInstant broadcast page (re-notes/95).
+    Page {
+        account: String,
+        url: String,
+        text: Option<String>,
+        banner: Option<String>,
+    },
 }
 
 struct NativeCall {
@@ -130,6 +137,8 @@ pub(super) struct PlatformState {
     received_batches: std::collections::HashSet<String>,
     import_lock: Arc<tokio::sync::Mutex<()>>,
     sync_until: Option<Instant>,
+    /// Broadcast pages asked for this session; each is read at most once.
+    pages_requested: std::collections::HashSet<String>,
 }
 impl PlatformState {
     pub(super) fn new() -> (Self, mpsc::UnboundedReceiver<PlatformUpdate>) {
@@ -145,10 +154,39 @@ impl PlatformState {
                 received_batches: Default::default(),
                 import_lock: Arc::new(tokio::sync::Mutex::new(())),
                 sync_until: None,
+                pages_requested: Default::default(),
             },
             rx,
         )
     }
+    /// Read broadcast pages not asked for yet, in the background; each result arrives as
+    /// [`PlatformUpdate::Page`]. A page that fails is not retried until the session changes.
+    pub(super) fn fetch_pages(&mut self, http: reqwest::Client, account: &str, urls: Vec<String>) {
+        const PAGE_BYTES: usize = 1024 * 1024;
+        for url in urls {
+            if !url.starts_with(crate::endpoints::ZINSTANT_STATIC) || !self.pages_requested.insert(url.clone()) {
+                continue;
+            }
+            let (http, updates, account) = (http.clone(), self.updates.clone(), account.to_string());
+            tokio::spawn(async move {
+                let response = http.get(&url).timeout(Duration::from_secs(20)).send().await;
+                let Ok(response) = response.and_then(|r| r.error_for_status()) else { return };
+                if response.content_length().is_some_and(|len| len as usize > PAGE_BYTES) {
+                    return;
+                }
+                let Ok(bytes) = response.bytes().await else { return };
+                if bytes.len() > PAGE_BYTES {
+                    return;
+                }
+                let html = String::from_utf8_lossy(&bytes);
+                let (text, banner) = crate::chat::zinstant_page_summary(&html);
+                if text.is_some() || banner.is_some() {
+                    let _ = updates.send(PlatformUpdate::Page { account, url, text, banner });
+                }
+            });
+        }
+    }
+
     /// Abort every owned task before the session is replaced or the parent exits.
     pub(super) fn stop(&mut self) {
         self.call = None;
@@ -164,6 +202,7 @@ impl PlatformState {
             task.abort();
         }
         self.received_batches.clear();
+        self.pages_requested.clear();
         self.sync_until = None;
         crate::history_sync::clear_sync_keys();
         crate::history_sync::set_last_mobile_sync_status(None);
@@ -279,7 +318,7 @@ impl PlatformState {
             },
             PlatformCommand::DownloadMedia{url,file_name,directory} => {
                 if self.download.as_ref().is_some_and(|task|!task.is_finished()){bail!(super::UserError("Một tệp đang được tải. Hãy chờ hoặc hủy lần tải trước."));}
-                validate_media_url(url,threads)?;
+                validate_media_url(url,threads,db_path)?;
                 let name=safe_file_name(file_name)?;let dir=PathBuf::from(directory);
                 if !dir.is_absolute() || !dir.is_dir(){bail!(super::UserError("Thư mục lưu không hợp lệ."));}
                 let destination=dir.join(&name);
@@ -608,7 +647,7 @@ fn safe_file_name(name: &str) -> Result<String> {
     }
     Ok(name.into())
 }
-fn validate_media_url(url: &str, threads: &[Thread]) -> Result<()> {
+fn validate_media_url(url: &str, threads: &[Thread], db_path: &str) -> Result<()> {
     let parsed =
         reqwest::Url::parse(url).map_err(|_| super::UserError("Địa chỉ tệp không hợp lệ."))?;
     if !matches!(parsed.scheme(), "http" | "https")
@@ -638,6 +677,11 @@ fn validate_media_url(url: &str, threads: &[Thread]) -> Result<()> {
                 || message.link_thumb.as_deref() == Some(url)
                 || message.sticker_image_url().as_deref() == Some(url)
         })
+        // Older pages of a chat are read from the store and are not all kept in memory.
+        && !(!db_path.is_empty()
+            && crate::store::MessageStore::open(db_path)
+                .and_then(|store| store.has_media_url(url))
+                .unwrap_or(false))
     {
         bail!(super::UserError(
             "Tệp không thuộc nội dung hội thoại đã tải."
@@ -871,8 +915,8 @@ mod tests {
         for name in ["../session.json", "a/b", "..", "a\\b", ""] {
             assert!(safe_file_name(name).is_err());
         }
-        assert!(validate_media_url("http://127.0.0.1/file", &[]).is_err());
-        assert!(validate_media_url("https://example.com/file", &[]).is_err());
+        assert!(validate_media_url("http://127.0.0.1/file", &[], "").is_err());
+        assert!(validate_media_url("https://example.com/file", &[], "").is_err());
     }
     #[tokio::test]
     async fn demo_never_opens_devices_or_files() {

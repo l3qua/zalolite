@@ -223,6 +223,7 @@ enum RowTone { case primary, secondary, accent, name, white, pill, time }
     private(set) var radii: (tl: CGFloat, tr: CGFloat, bl: CGFloat, br: CGFloat) = (18, 18, 18, 18)
     private(set) var senderRect: CGRect?
     private(set) var quote: (rect: CGRect, bar: CGRect)?
+    private(set) var quoteThumb: (rect: CGRect, url: URL)?
     private(set) var photo: (rect: CGRect, url: URL, radius: CGFloat)?
     private(set) var link: (rect: CGRect, bar: CGRect, url: URL)?
     private(set) var caption: (rect: CGRect, block: TextBlock)?
@@ -274,18 +275,29 @@ enum RowTone { case primary, secondary, accent, name, white, pill, time }
         }
         if let reply = message.replyToText, !reply.isEmpty {
             gap()
-            let limit = inner - 23
+            // A quoted photo or video shows as a small square after the bar, like Zalo.
+            let thumbURL = input.showThumbnails ? safeWebURL(message.replyToThumbnail) : nil
+            let thumbSide: CGFloat = 40
+            let textX: CGFloat = thumbURL == nil ? 17 : 17 + thumbSide + 8
+            let limit = inner - textX - 6
             var ty = cy + 5, tw: CGFloat = 0
             if let name = message.replyToSender {
                 let block = RowText.block(name, .quoteName, width: limit, maxLines: 1)
-                texts.append(.init(block: block, origin: CGPoint(x: 17, y: ty), tone: .accent, moves: true))
+                texts.append(.init(block: block, origin: CGPoint(x: textX, y: ty), tone: .accent, moves: true))
                 ty += block.size.height + 2; tw = block.size.width
             }
             let block = RowText.block(reply, .quoteText, width: limit, maxLines: 2)
-            texts.append(.init(block: block, origin: CGPoint(x: 17, y: ty), tone: .secondary, moves: true))
+            texts.append(.init(block: block, origin: CGPoint(x: textX, y: ty), tone: .secondary, moves: true))
             ty += block.size.height; tw = max(tw, block.size.width)
-            let rect = CGRect(x: 0, y: cy, width: tw + 23, height: ty + 5 - cy)
+            if thumbURL != nil, ty < cy + 5 + thumbSide {
+                // Centre the text beside the taller picture.
+                let shift = ((cy + 5 + thumbSide) - ty) / 2
+                for index in texts.indices.suffix(message.replyToSender == nil ? 1 : 2) { texts[index].origin.y += shift }
+                ty = cy + 5 + thumbSide
+            }
+            let rect = CGRect(x: 0, y: cy, width: tw + textX + 6, height: ty + 5 - cy)
             quote = (rect, CGRect(x: 6, y: cy + 5, width: 3, height: rect.height - 10))
+            if let thumbURL { quoteThumb = (CGRect(x: 17, y: (rect.midY - thumbSide / 2).rounded(), width: thumbSide, height: thumbSide), thumbURL) }
             cy = rect.maxY; cw = max(cw, rect.width)
         }
         // Text under a photo wraps to the photo's width, so the bubble never grows past it.
@@ -353,6 +365,7 @@ enum RowTone { case primary, secondary, accent, name, white, pill, time }
         for index in first..<texts.count { texts[index].origin.x += dx; texts[index].origin.y += dy }
         senderRect = senderRect?.offsetBy(dx: dx, dy: dy)
         if let value = quote { quote = (value.rect.offsetBy(dx: dx, dy: dy), value.bar.offsetBy(dx: dx, dy: dy)) }
+        if let value = quoteThumb { quoteThumb = (value.rect.offsetBy(dx: dx, dy: dy), value.url) }
         if let value = photo { photo = (value.rect.offsetBy(dx: dx, dy: dy), value.url, value.radius) }
         if let value = link { link = (value.rect.offsetBy(dx: dx, dy: dy), value.bar.offsetBy(dx: dx, dy: dy), value.url) }
         if let value = caption { caption = (value.rect.offsetBy(dx: dx, dy: dy), value.block) }
@@ -393,6 +406,7 @@ enum RowTone { case primary, secondary, accent, name, white, pill, time }
         hasher.combine(pill.map { $0.minX - drawn.minX } ?? -1)
         hasher.combine(timeRect.minX - drawn.minX)
         hasher.combine(avatar.map { $0.minX - drawn.minX } ?? -1)
+        hasher.combine(quoteThumb?.url)
         for text in texts { hasher.combine(text.origin.x - drawn.minX); hasher.combine(text.origin.y - drawn.minY); hasher.combine(text.block.lines.count); hasher.combine(text.block.size.width) }
         signature = hasher.finalize()
     }
@@ -416,6 +430,9 @@ enum RowTone { case primary, secondary, accent, name, white, pill, time }
     private var photoURL: URL?
     private var photoFailed = false
     private var photoTask: Task<Void, Never>?
+    private var quoteImage: NSImage?
+    private var quoteImageURL: URL?
+    private var quoteImageTask: Task<Void, Never>?
     private var face: NSImage?
     private var faceURL: URL?
     private var faceTask: Task<Void, Never>?
@@ -462,6 +479,7 @@ enum RowTone { case primary, secondary, accent, name, white, pill, time }
             setAccessibilityLabel([next.input.displayName, MediaPresentation.caption(message), RowText.time(message)].filter { !$0.isEmpty }.joined(separator: ", "))
         }
         loadPhoto(next.photo?.url)
+        loadQuoteImage(next.quoteThumb?.url)
         loadFace(next.avatar == nil ? nil : safeWebURL(next.input.senderAvatar))
         let unchanged = sameMessage && previous?.signature == next.signature && previous?.input.selected == next.input.selected &&
             previous?.input.highlighted == next.input.highlighted && previous?.input.swipeOffset == next.input.swipeOffset &&
@@ -485,6 +503,18 @@ enum RowTone { case primary, secondary, accent, name, white, pill, time }
             }
             guard !Task.isCancelled, let self, self.photoURL == url else { return }
             self.photo = image; self.photoFailed = image == nil; self.needsDisplay = true
+        }
+    }
+
+    private func loadQuoteImage(_ url: URL?) {
+        guard url != quoteImageURL else { return }
+        quoteImageTask?.cancel(); quoteImageURL = url; quoteImage = nil
+        guard let url else { return }
+        if let ready = PhotoCache.shared.cached(url) { quoteImage = ready; return }
+        quoteImageTask = Task { [weak self] in
+            let image = try? await PhotoCache.shared.image(url)
+            guard !Task.isCancelled, let self, self.quoteImageURL == url else { return }
+            self.quoteImage = image; self.needsDisplay = true
         }
     }
 
@@ -671,6 +701,16 @@ enum RowTone { case primary, secondary, accent, name, white, pill, time }
             context.fillPath()
             context.addPath(rounded(quote.bar, 1.5))
             context.setFillColor((outgoing ? OutgoingBubble.current.text : NSColor.controlAccentColor).cgColor); context.fillPath()
+        }
+        if let thumb = layout.quoteThumb {
+            context.saveGState()
+            context.addPath(rounded(thumb.rect, 5)); context.clip()
+            if let quoteImage { draw(image: quoteImage, in: thumb.rect, fill: true, context: context) }
+            else {
+                context.setFillColor(NSColor.labelColor.withAlphaComponent(0.08).cgColor); context.fill(thumb.rect)
+                symbol("photo", size: 13, weight: .regular, color: .secondaryLabelColor, in: thumb.rect)
+            }
+            context.restoreGState()
         }
         if let link = layout.link {
             context.addPath(rounded(link.bar, 1.5))
