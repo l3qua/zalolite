@@ -72,21 +72,37 @@ struct NativeComposer: NSViewRepresentable {
             context.coordinator.focusRequest = focusRequest
             editor.requestTypingFocus(focusRequest != nil)
         }
-        if editor.string != text && !editor.hasMarkedText() {
-            // A draft replaced from outside (another conversation, or cleared after sending) must not be
-            // undone back into the previous text.
+        // A draft replaced from outside (another conversation, or cleared after sending) wins even over
+        // a word the input method is still composing. Telex keeps the last word marked until a space,
+        // so clicking Send left it in the editor and typing brought the sent text back into the draft.
+        // A binding that only lags behind the editor's own typing is not a replacement.
+        let replaced = editor.string != text && text != context.coordinator.lastTyped
+        if replaced && editor.hasMarkedText() {
+            // Ending the composition commits the word; that edit must not reach the binding.
+            context.coordinator.applying = true
+            editor.inputContext?.discardMarkedText()
+            editor.unmarkText()
+            context.coordinator.applying = false
+        }
+        if editor.string != text && (replaced || !editor.hasMarkedText()) {
+            // The replacement must not be undone back into the previous text.
             if let storage = editor.textStorage { editor.undoManager?.removeAllActions(withTarget: storage) }
             editor.string = text
             editor.setSelectedRange(NSRange(location: (text as NSString).length, length: 0))
+            context.coordinator.lastTyped = text
         }
     }
 
     final class Coordinator: NSObject, NSTextViewDelegate {
         var parent: NativeComposer
         var focusRequest: String?
+        /// The editor's text as last written to the binding, to tell a lagging binding from a replacement.
+        var lastTyped = ""
+        var applying = false
         init(_ parent: NativeComposer) { self.parent = parent }
         func textDidChange(_ notification: Notification) {
-            if let editor = notification.object as? NSTextView { parent.text = editor.string }
+            guard !applying else { return }
+            if let editor = notification.object as? NSTextView { lastTyped = editor.string; parent.text = editor.string }
         }
     }
 }

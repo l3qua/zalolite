@@ -40,6 +40,10 @@ pub const WPA_CHAT: &str = "https://wpa.chat.zalo.me";
 /// Public sticker image CDN used by the existing desktop sticker renderer.
 pub const STICKER_CDN: &str = "https://api.zaloapp.com";
 
+/// Static host of Zalo's "zInstant" pages: the HTML body of system and official-account broadcasts
+/// (`chat.webcontent`), linked from the message as `params.pcItem.data_url`. Read without cookies.
+pub const ZINSTANT_STATIC: &str = "https://zinst-stc.zadn.vn/";
+
 /// Existing mobile backup CDN suffixes accepted by the native sync adapter.
 pub const MOBILE_BACKUP_DOMAINS: &[&str] = &["zalo.me", "zaloapp.com", "zdn.vn", "zadn.vn"];
 

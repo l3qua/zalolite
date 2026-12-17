@@ -5609,6 +5609,148 @@ impl BoardPart {
     }
 }
 
+/// Address of the HTML page that holds a `chat.webcontent` broadcast: `params.pcItem.data_url`
+/// (the desktop layout), else `params.item.data_url`. Only pages on Zalo's zInstant host qualify.
+pub fn zinstant_page(content: &Value) -> Option<String> {
+    let content = match content {
+        Value::String(_) => json_field(Some(content))?,
+        other => other.clone(),
+    };
+    let params = json_field(content.get("params"))?;
+    ["pcItem", "item"].into_iter().find_map(|key| {
+        let item = json_field(params.get(key))?;
+        text_field(item.get("data_url")).filter(|url| url.starts_with(crate::endpoints::ZINSTANT_STATIC))
+    })
+}
+
+/// Give a broadcast saved before broadcasts had a card its card again, from the wire copy kept
+/// with the message. Returns whether a card was added.
+pub fn restore_webcontent_card(message: &mut ChatMessage) -> bool {
+    if message.card.is_some() {
+        return false;
+    }
+    let kind = message.wire_ref.original_type.as_ref().and_then(Value::as_str).unwrap_or_default();
+    if !kind.starts_with("chat.webcontent") {
+        return false;
+    }
+    let Some(page) = message.wire_ref.fields.get("content").and_then(zinstant_page) else {
+        return false;
+    };
+    message.card = Some(serde_json::json!({"kind":"board","page":page,"parts":[
+        {"title":message.text.trim(),"desc":null,"thumb":null,"url":null,"header":true}
+    ]}));
+    true
+}
+
+/// The zInstant page a broadcast card still waits for.
+pub fn webcontent_page_pending(message: &ChatMessage) -> Option<String> {
+    let card = message.card.as_ref()?;
+    (card.get("page_loaded").is_none()).then(|| card.get("page")?.as_str().map(str::to_string)).flatten()
+}
+
+/// Put a page's text and banner into the broadcast card that links it. Returns whether it changed.
+pub fn fill_webcontent_page(message: &mut ChatMessage, page: &str, text: Option<&str>, banner: Option<&str>) -> bool {
+    let Some(card) = message.card.as_mut() else { return false };
+    if card.get("page").and_then(Value::as_str) != Some(page) || card.get("page_loaded").is_some() {
+        return false;
+    }
+    if let Some(part) = card.get_mut("parts").and_then(Value::as_array_mut).and_then(|parts| parts.first_mut()) {
+        // Some templates open with the title again.
+        let title = part["title"].as_str().unwrap_or_default().trim().to_string();
+        let text = text.map(|text| match text.split_once('\n') {
+            Some((first, rest)) if first.trim() == title => rest,
+            _ if text.trim() == title => "",
+            _ => text,
+        }).filter(|text| !text.trim().is_empty());
+        part["desc"] = serde_json::json!(text);
+        part["thumb"] = serde_json::json!(banner);
+    }
+    card["page_loaded"] = serde_json::json!(true);
+    true
+}
+
+/// Text and banner picture of a zInstant page. Paragraphs come from the message block when the
+/// template has one, and never from its buttons; the banner is the first content picture in the
+/// page's styles (Zalo's design-system icons and fonts are skipped).
+pub fn zinstant_page_summary(html: &str) -> (Option<String>, Option<String>) {
+    fn strip_tags(text: &str) -> String {
+        let mut out = String::with_capacity(text.len());
+        let mut in_tag = false;
+        for ch in text.chars() {
+            match ch {
+                '<' => in_tag = true,
+                '>' if in_tag => in_tag = false,
+                _ if !in_tag => out.push(ch),
+                _ => {}
+            }
+        }
+        out
+    }
+    fn unescape(text: &str) -> String {
+        text.replace("&nbsp;", " ").replace("&quot;", "\"").replace("&#39;", "'").replace("&apos;", "'")
+            .replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
+    }
+    fn without_blocks(text: &str, open: &str, close: &str) -> String {
+        let mut out = String::with_capacity(text.len());
+        let mut rest = text;
+        while let Some(start) = rest.find(open) {
+            out.push_str(&rest[..start]);
+            match rest[start..].find(close) {
+                Some(end) => rest = &rest[start + end + close.len()..],
+                None => { rest = ""; break; }
+            }
+        }
+        out.push_str(rest);
+        out
+    }
+    let styles: String = {
+        let mut all = String::new();
+        let mut rest = html;
+        while let Some(start) = rest.find("<style") {
+            let Some(open_end) = rest[start..].find('>') else { break };
+            let body = &rest[start + open_end + 1..];
+            let end = body.find("</style>").unwrap_or(body.len());
+            all.push_str(&body[..end]);
+            all.push(' ');
+            rest = &body[end..];
+        }
+        all
+    };
+    let banner = styles.split("url(").skip(1).find_map(|tail| {
+        let url = tail.trim_start_matches(['"', '\'']);
+        let end = url.find(['"', '\'', ')']).unwrap_or(url.len());
+        let url = &url[..end];
+        let lower = url.to_ascii_lowercase();
+        let picture = [".jpg", ".jpeg", ".png", ".webp", ".gif"].iter().any(|ext| lower.split('?').next().unwrap_or("").ends_with(ext));
+        (url.starts_with("https://") && picture && !lower.contains("/zds/") && !lower.contains("/icon")).then(|| url.to_string())
+    });
+    let body = html.find("<body").map(|at| &html[at..]).unwrap_or(html);
+    let body = without_blocks(&without_blocks(body, "<script", "</script>"), "<style", "</style>");
+    let start = body.find("id=\"messages\"").unwrap_or(0);
+    let end = body.find("id=\"buttons\"").filter(|end| *end > start).unwrap_or(body.len());
+    let section = &body[start..end];
+    let mut paragraphs = Vec::new();
+    let mut rest = section;
+    while let Some(open) = rest.find("<p") {
+        let after = &rest[open + 2..];
+        if !after.starts_with(['>', ' ', '\n', '\t']) { rest = after; continue; }
+        let Some(gt) = after.find('>') else { break };
+        let inner = &after[gt + 1..];
+        let close = inner.find("</p>").unwrap_or(inner.len());
+        let text = unescape(&strip_tags(&inner[..close]));
+        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !text.is_empty() { paragraphs.push(text); }
+        rest = &inner[close..];
+    }
+    let mut text = String::new();
+    for paragraph in paragraphs {
+        if text.chars().count() > 900 { break; }
+        if !text.is_empty() { text.push('\n'); }
+        text.push_str(&paragraph);
+    }
+    ((!text.is_empty()).then_some(text), banner)
+}
+
 /// `chat.ecard` content (title, description, thumb, href) as a one-part card.
 pub fn ecard_board(content: &Value) -> Option<RichCard> {
     let parsed = match content {
@@ -6089,6 +6231,15 @@ fn parse_chat_message(it: &Value) -> Option<ChatMessage> {
             card = Some(board_card_json(&parts));
         }
         _ => {}
+    }
+    // Zalo broadcasts carry only a title; the body is an HTML page the worker reads later and
+    // fills into this card (re-notes/95).
+    if card.is_none() && msg_type.starts_with("chat.webcontent") {
+        if let Some(page) = raw_content_val.and_then(zinstant_page) {
+            card = Some(serde_json::json!({"kind":"board","page":page,"parts":[
+                {"title":content.trim(),"desc":null,"thumb":null,"url":null,"header":true}
+            ]}));
+        }
     }
 
     Some(ChatMessage {
@@ -9673,6 +9824,60 @@ mod rich_card_tests {
         assert_eq!(card["parts"][0]["thumb"], "https://s.zalo.example/e.jpg");
         assert!(card["parts"][0]["url"].is_null());
         assert!(message.link_src.is_none());
+    }
+}
+
+#[cfg(test)]
+mod webcontent_tests {
+    use super::*;
+    use serde_json::json;
+
+    const PAGE: &str = "https://zinst-stc.zadn.vn/static/3m/1/20261123/abc?data=html";
+
+    fn broadcast() -> Value {
+        let params = json!({"item":{"data_url":"https://zinst-stc.zadn.vn/static/3m/1/x/mobile"},
+            "pcItem": json!({"data_url": PAGE}).to_string(),
+            "customMsg":{"msg":{"vi":"✨ Mừng ngày Văn hóa Việt Nam"}}});
+        json!({"msgId":"5","uidFrom":"7","ts":1,"msgType":"chat.webcontent",
+               "content":{"title":"","description":"","href":"","thumb":"","action":"","childnumber":0,
+                          "params":params.to_string()}})
+    }
+
+    #[test]
+    fn broadcasts_get_a_card_that_waits_for_their_page() {
+        let mut message = parse_chat_message(&broadcast()).unwrap();
+        let card = message.card.clone().unwrap();
+        assert_eq!(card["kind"], "board");
+        assert_eq!(card["page"], PAGE);
+        assert_eq!(webcontent_page_pending(&message).as_deref(), Some(PAGE));
+        assert!(fill_webcontent_page(&mut message, PAGE, Some("Chào mừng"), Some("https://res.example.vn/b.jpg")));
+        let card = message.card.as_ref().unwrap();
+        assert_eq!(card["parts"][0]["desc"], "Chào mừng");
+        assert_eq!(card["parts"][0]["thumb"], "https://res.example.vn/b.jpg");
+        assert_eq!(webcontent_page_pending(&message), None);
+        assert!(!fill_webcontent_page(&mut message, PAGE, Some("again"), None));
+
+        let mut old = ChatMessage { text: "✨ Mừng ngày".into(), wire_ref: crate::message_model::WireMessageRef::from_raw(&broadcast()), ..Default::default() };
+        assert!(restore_webcontent_card(&mut old));
+        assert_eq!(webcontent_page_pending(&old).as_deref(), Some(PAGE));
+    }
+
+    #[test]
+    fn pages_on_other_hosts_are_ignored() {
+        let content = json!({"params": json!({"pcItem":{"data_url":"https://example.com/page"}}).to_string()});
+        assert_eq!(zinstant_page(&content), None);
+    }
+
+    #[test]
+    fn a_page_summary_keeps_the_message_and_drops_buttons_and_icons() {
+        let html = r#"<html><head><style>.a{background-image:url("https://res-zalo.zadn.vn/zds/v1/zds_ic_x.png")}
+            .b{background-image:url(https://res-zalo.zadn.vn/upload/media/2026/banner.png)}</style></head>
+            <body><script>var p="<p>no</p>";</script><div id="banner"></div><div id="messages">
+            <p class="message"> Chào mừng &amp; tôn vinh: </p><p class="m"><span>• Bộ sticker</span><span>: vui</span></p>
+            </div><div id="buttons"><p class="title_button">Tải bộ sticker</p></div></body></html>"#;
+        let (text, banner) = zinstant_page_summary(html);
+        assert_eq!(text.as_deref(), Some("Chào mừng & tôn vinh:\n• Bộ sticker: vui"));
+        assert_eq!(banner.as_deref(), Some("https://res-zalo.zadn.vn/upload/media/2026/banner.png"));
     }
 }
 

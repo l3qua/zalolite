@@ -84,9 +84,11 @@ extension AppStore {
         if supports("list_friend_requests") && !busy.contains("list_friend_requests") { send("list_friend_requests") }
     }
     /// Reads pending friend requests so the conversation list can show how many wait.
+    /// This runs on a timer, so a failure (Zalo often answers 404 or drops the connection here)
+    /// stays silent; opening the Invitations tab still reports errors.
     func refreshFriendRequests() {
         guard session.loggedIn, !demo, supports("list_friend_requests"), !busy.contains("list_friend_requests") else { return }
-        send("list_friend_requests")
+        if let id = send("list_friend_requests") { quietRequests.insert(id) }
     }
     func openContact(_ row: FeatureRow) {
         if let existing = threads.first(where: { $0.id == row.id }) {
