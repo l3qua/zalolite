@@ -198,16 +198,35 @@ final class ComposerTextView: NSTextView {
             if window.makeFirstResponder(self) { self.needsTypingFocus = false }
         }
     }
+    /// Set while a sending Return is handed to the input method to commit a composing word.
+    private var returnSendsAfterCommit = false
     override func keyDown(with event: NSEvent) {
         if event.keyCode == 36 || event.keyCode == 76 {
-            // IME confirmation must reach AppKit before Return is interpreted as send.
-            if hasMarkedText() { super.keyDown(with: event); return }
             let returnSends = UserDefaults.standard.object(forKey: "nativeSendWithReturn") as? Bool ?? true
-            if event.modifierFlags.contains(.shift) || event.modifierFlags.contains(.option) || !returnSends && !event.modifierFlags.contains(.command) {
-                insertNewlineIgnoringFieldEditor(nil)
-            } else if isEditable { onSend?() }
+            let wantsNewline = event.modifierFlags.contains(.shift) || event.modifierFlags.contains(.option)
+                || !returnSends && !event.modifierFlags.contains(.command)
+            if hasMarkedText() {
+                // Telex keeps the last word marked, so Return goes to the input method first. It commits
+                // the word and then passes Return on as a newline, which made the first Return break the
+                // line and only the second send. A sending Return sends once the word is committed.
+                returnSendsAfterCommit = !wantsNewline
+                super.keyDown(with: event)
+                if returnSendsAfterCommit {
+                    // The input method kept Return to itself: send now if the word is committed.
+                    returnSendsAfterCommit = false
+                    if !hasMarkedText(), isEditable { onSend?() }
+                }
+                return
+            }
+            if wantsNewline { insertNewlineIgnoringFieldEditor(nil) }
+            else if isEditable { onSend?() }
             return
         }
         super.keyDown(with: event)
+    }
+    override func insertNewline(_ sender: Any?) {
+        guard returnSendsAfterCommit else { super.insertNewline(sender); return }
+        returnSendsAfterCommit = false
+        if isEditable { onSend?() }
     }
 }

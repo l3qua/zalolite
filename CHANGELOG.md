@@ -8,6 +8,16 @@ Xem thêm quy ước tại [ADR 0003 — Chính sách Changelog & Release Notes]
 ### Fixed (Sửa lỗi)
 - **Gửi tập tin / video đính kèm thất bại với HTTP 405 ([#75](https://github.com/ctdoteam1110/ctdozlite/issues/75)):** `send_attachment` (`src/chat.rs`) chờ sự kiện điều khiển `file_done` (WebSocket `cmd 601`/`603` hoặc `lp_control`) để lấy `fileUrl` trước khi gọi `asyncfile/msg`, thay vì gửi thiếu `fileUrl` rồi rơi vào endpoint `sharefile_full` đã bị khai tử. Lỗi tải lên từng phần (chunk) nay được báo rõ thay vì bị bỏ qua.
 
+## [0.0.28] - 2026-12-17 — Danh bạ gọn hơn, Return gửi ngay
+
+### Danh bạ gọn hơn
+
+- Bỏ tiêu đề lớn ở các mục Danh bạ; tìm kiếm, số lượng và các nút nằm chung một hàng ở trên cùng. Cột menu bên trái gọn hơn.
+
+### Sửa lỗi
+
+- **Return phải nhấn hai lần mới gửi** khi gõ tiếng Việt bằng Telex.
+
 ## [0.0.27] - 2026-12-17 — tin của Zalo có nội dung, sửa ô soạn tin
 
 ### Tin của Zalo có nội dung
